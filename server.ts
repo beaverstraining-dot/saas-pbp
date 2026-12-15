@@ -1,8 +1,14 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
-import express, { type Request, type Response } from 'express';
-import { createServer as createViteServer } from 'vite';
+import { pathToFileURL } from 'node:url';
+import express, {
+  type Express,
+  type NextFunction,
+  type Request,
+  type Response,
+} from 'express';
 import {
   buildEventStartUtc,
   calculateAgeAtDate,
@@ -54,6 +60,36 @@ import {
 } from './src/server/supabase.ts';
 
 const PORT = Number(process.env.PORT || 3000);
+
+export interface CreateAppOptions {
+  enableStaticFallback?: boolean;
+  distDir?: string;
+}
+
+export function isVercelRuntime(): boolean {
+  return Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+}
+
+function getAllowedOrigins(): Set<string> {
+  const origins = new Set<string>([
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'http://localhost:5173',
+  ]);
+  const envUrls = [
+    process.env.APP_URL,
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '',
+  ];
+  for (const raw of envUrls) {
+    const trimmed = (raw || '').trim().replace(/\/+$/, '');
+    if (trimmed) origins.add(trimmed);
+  }
+  return origins;
+}
 
 // In-memory LRU-style cache for parsed GPX preview coordinates & CSV exports (sourced from Private Storage)
 const gpxPreviewCache = new Map<string, RouteCoordinate[]>();
@@ -480,8 +516,46 @@ async function loadMappedEventsAndResultsForQualification(riderId: string) {
   return { events, results };
 }
 
-async function startServer() {
+function attachSpaStaticFallback(appInstance: Express, customDistDir?: string): void {
+  const distDir = customDistDir || path.resolve(process.cwd(), 'dist');
+  appInstance.use(express.static(distDir));
+  appInstance.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
+    const indexPath = path.join(distDir, 'index.html');
+    if (!fs.existsSync(indexPath)) {
+      res.status(404).send('Build de produção não encontrado em dist/index.html.');
+      return;
+    }
+    res.sendFile(indexPath);
+  });
+}
+
+export function createApp(options: CreateAppOptions = {}): Express {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (req.path === '/api' || req.path.startsWith('/api/')) {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      const allowedOrigins = getAllowedOrigins();
+      if (origin && allowedOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,PUT,DELETE,OPTIONS');
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Authorization,Content-Type,x-organization-id,x-device-id,x-webhook-secret',
+        );
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '10mb' }));
 
   // Public non-secret runtime config for Supabase Auth client initialization
@@ -3746,24 +3820,86 @@ async function startServer() {
     }
   });
 
-  // Vite middleware in development, static dist in production
-  if (process.env.NODE_ENV !== 'production') {
+  // Explicit JSON 404 for unknown /api/* routes (never captured by SPA fallback)
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Rota de API não encontrada.' });
+  });
+
+  // Global error handler (malformed JSON, payload limits, unexpected API errors)
+  app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const isApi = req.path === '/api' || req.path.startsWith('/api/');
+    if (err instanceof HttpError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Corpo JSON inválido na requisição.' });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : 'Erro interno do servidor.';
+    console.error('[RotaBrevet Server Error]', msg);
+    if (isApi) {
+      res.status(500).json({ error: msg });
+      return;
+    }
+    res.status(500).send('Erro interno do servidor.');
+  });
+
+  if (options.enableStaticFallback) {
+    attachSpaStaticFallback(app, options.distDir);
+  }
+
+  return app;
+}
+
+export const app: Express = createApp();
+export default app;
+
+export async function startLocalServer(): Promise<void> {
+  const pubCfg = getSupabasePublicConfig();
+  if (!pubCfg.configured) {
+    console.warn(
+      `[RotaBrevet] Aviso: configuração Supabase incompleta (${pubCfg.missingEnvVars.join(', ')}). /api/config informará configuração pendente até o preenchimento das variáveis.`,
+    );
+  }
+
+  const localApp = createApp({ enableStaticFallback: false });
+
+  // Vite middleware only in local development; never on Vercel or production builds
+  if (process.env.NODE_ENV !== 'production' && !isVercelRuntime()) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    localApp.use((req, res, next) => {
+      if (req.path === '/api' || req.path.startsWith('/api/')) {
+        next();
+        return;
+      }
+      vite.middlewares(req, res, next);
     });
+  } else if (!isVercelRuntime()) {
+    attachSpaStaticFallback(localApp);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  localApp.listen(PORT, '0.0.0.0', () => {
     console.log(`RotaBrevet server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer();
+function isDirectEntryPoint(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const resolved = fs.realpathSync(path.resolve(entry));
+    const current = fs.realpathSync(path.resolve(new URL(import.meta.url).pathname));
+    return pathToFileURL(resolved).href === pathToFileURL(current).href;
+  } catch {
+    return false;
+  }
+}
+
+if (!isVercelRuntime() && !process.env.NODE_TEST_CONTEXT && isDirectEntryPoint()) {
+  void startLocalServer();
+}

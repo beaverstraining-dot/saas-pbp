@@ -103,6 +103,24 @@ npm start
 
 ---
 
+## Hospedagem Integral na Vercel
+
+O projeto está configurado para hospedagem completa na **Vercel** (Frontend Vite React 19 + Serverless API Express em Node.js 24.x):
+
+- `vite.config.ts`: `base: '/'` e preservação do bundle em `dist/`.
+- `api/index.ts` e `server.ts`: função serverless exportando a aplicação Express sem executar `app.listen()` ou `vite.middlewares` na Vercel.
+- `vercel.json`: roteia `/api/*` para a função Express (`/api`) e todas as rotas SPA (`/((?!api/).*)`) para `/index.html`.
+- `package.json`: `"engines": { "node": "24.x" }`.
+
+### Variáveis obrigatórias no painel da Vercel (Settings -> Environment Variables)
+- `SUPABASE_URL` (`https://leawgsvecfrhttsdmiyc.supabase.co`)
+- `SUPABASE_ANON_KEY` (chave pública anon)
+- `SUPABASE_SERVICE_ROLE_KEY` (**somente servidor** — nunca usar prefixo `VITE_`)
+- `VITE_SUPABASE_URL` e `VITE_SUPABASE_ANON_KEY` (opcionais como fallback de build; `/api/config` também fornece a configuração pública em runtime)
+- `PAYMENT_WEBHOOK_SECRET` (opcional, para validação de webhooks de eventos amadores)
+
+---
+
 ## Deploy de Migrations e CI/CD (`main`)
 
 O repositório conta com o workflow `.github/workflows/supabase-migrations.yml` na branch `main`, que exige os secrets:

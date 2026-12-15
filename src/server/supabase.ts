@@ -17,6 +17,7 @@ export interface SupabasePublicConfig {
   url: string;
   anonKey: string;
   projectId: string;
+  missingEnvVars: string[];
 }
 
 export interface VerifiedMembership {
@@ -59,23 +60,29 @@ export function getSupabasePublicConfig(): SupabasePublicConfig {
   const serviceKey = readEnv('SUPABASE_SERVICE_ROLE_KEY');
   const match = url.match(/https:\/\/([a-z0-9-]+)\.supabase\.co/i);
 
+  const missingEnvVars: string[] = [];
+  if (!url) missingEnvVars.push('SUPABASE_URL');
+  if (!anonKey) missingEnvVars.push('SUPABASE_ANON_KEY');
+  if (!serviceKey) missingEnvVars.push('SUPABASE_SERVICE_ROLE_KEY');
+
   return {
     configured: Boolean(url && anonKey && serviceKey),
     authConfigured: Boolean(url && anonKey),
     url,
     anonKey,
     projectId: match?.[1] || 'leawgsvecfrhttsdmiyc',
+    missingEnvVars,
   };
 }
 
 export function getSupabaseAdmin(): SupabaseClient {
-  const url = readEnv('SUPABASE_URL') || readEnv('VITE_SUPABASE_URL');
+  const { url, anonKey, missingEnvVars } = getSupabasePublicConfig();
   const serviceKey = readEnv('SUPABASE_SERVICE_ROLE_KEY');
 
-  if (!url || !serviceKey) {
+  if (!url || !anonKey || !serviceKey) {
     throw new HttpError(
       503,
-      'Integração Supabase pendente de configuração no servidor. Defina SUPABASE_URL, SUPABASE_ANON_KEY e SUPABASE_SERVICE_ROLE_KEY no arquivo .env.',
+      `Integração Supabase pendente de configuração no servidor. Variáveis ausentes: ${missingEnvVars.join(', ')}.`,
     );
   }
 
