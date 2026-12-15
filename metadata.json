@@ -1,0 +1,6 @@
+{
+  "name": "RotaBrevet",
+  "description": "Plataforma SaaS multi-organização para gestão de brevets BRM, provas amadoras de ciclismo, controles offline, apuração auditada e qualificação PBP.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
