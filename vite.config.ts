@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: '/saas-pbp/',
+    
     plugins: [
       react(),
       tailwindcss(),
