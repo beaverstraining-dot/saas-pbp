@@ -11,12 +11,14 @@ ALTER TABLE public.organizations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.riders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rider_emergency_contacts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rider_auth_links ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.rider_claim_tokens ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.organization_riders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.saas_platform_admins ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.roles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.permissions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.organization_roles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.role_permissions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.organization_role_permissions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.memberships ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rule_sets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rule_versions ENABLE ROW LEVEL SECURITY;
@@ -27,6 +29,7 @@ ALTER TABLE public.event_staff ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.files ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.route_versions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.controls ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.control_assignments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.control_windows ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.registrations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.registration_consents ENABLE ROW LEVEL SECURITY;
@@ -123,8 +126,17 @@ CREATE POLICY org_roles_select_member ON public.organization_roles
 
 CREATE POLICY org_roles_manage ON public.organization_roles
   FOR ALL TO authenticated
-  USING (private.has_org_permission(organization_id, 'org.manage_members'))
-  WITH CHECK (private.has_org_permission(organization_id, 'org.manage_members'));
+  USING (private.has_org_permission(organization_id, 'org.manage_members') OR private.is_saas_admin())
+  WITH CHECK (private.has_org_permission(organization_id, 'org.manage_members') OR private.is_saas_admin());
+
+CREATE POLICY org_role_perms_select ON public.organization_role_permissions
+  FOR SELECT TO authenticated
+  USING (private.is_org_member(organization_id) OR private.is_saas_admin());
+
+CREATE POLICY org_role_perms_manage ON public.organization_role_permissions
+  FOR ALL TO authenticated
+  USING (private.has_org_permission(organization_id, 'org.manage_members') OR private.is_saas_admin())
+  WITH CHECK (private.has_org_permission(organization_id, 'org.manage_members') OR private.is_saas_admin());
 
 -- Memberships: usuário vê seu próprio vínculo ou membros da org se tiver org.manage_members
 CREATE POLICY memberships_select ON public.memberships
@@ -190,20 +202,7 @@ CREATE POLICY riders_insert_self_or_staff ON public.riders
   FOR INSERT TO authenticated
   WITH CHECK (
     auth.uid() IS NOT NULL
-    AND (
-      NOT EXISTS (
-        SELECT 1 FROM public.rider_auth_links ral
-        WHERE ral.user_id = auth.uid()
-      )
-      OR EXISTS (
-        SELECT 1 FROM public.memberships m
-        JOIN public.role_permissions rp ON rp.role_id = m.role_id
-        JOIN public.permissions p ON p.id = rp.permission_id
-        WHERE m.user_id = auth.uid()
-          AND m.status = 'active'
-          AND p.code = 'registration.write'
-      )
-    )
+    AND private.can_insert_rider_profile(email)
   );
 
 CREATE POLICY riders_update_self ON public.riders
@@ -217,7 +216,19 @@ CREATE POLICY rider_auth_links_select_self ON public.rider_auth_links
 
 CREATE POLICY rider_auth_links_insert_self ON public.rider_auth_links
   FOR INSERT TO authenticated
-  WITH CHECK (user_id = auth.uid());
+  WITH CHECK (
+    user_id = auth.uid()
+    AND private.can_self_link_rider(rider_id)
+  );
+
+CREATE POLICY rider_claim_tokens_select ON public.rider_claim_tokens
+  FOR SELECT TO authenticated
+  USING (private.has_org_permission(organization_id, 'registration.write'));
+
+CREATE POLICY rider_claim_tokens_write ON public.rider_claim_tokens
+  FOR ALL TO authenticated
+  USING (private.has_org_permission(organization_id, 'registration.write'))
+  WITH CHECK (private.has_org_permission(organization_id, 'registration.write'));
 
 -- Contatos de emergência: estritamente o próprio ciclista OU equipe operacional com rider.read_emergency no evento/clube
 CREATE POLICY rider_emergency_select ON public.rider_emergency_contacts
@@ -360,11 +371,11 @@ CREATE POLICY route_versions_write ON public.route_versions
   USING (private.has_org_permission(organization_id, 'route.write'))
   WITH CHECK (private.has_org_permission(organization_id, 'route.write'));
 
--- RF-014: Controles secretos visíveis EXCLUSIVAMENTE para quem possui control.read_secret na organização
+-- RF-014: Controles secretos visíveis EXCLUSIVAMENTE para governança do evento ou fiscal atribuído em control_assignments
 CREATE POLICY controls_select ON public.controls
   FOR SELECT TO authenticated
   USING (
-    (is_secret = TRUE AND private.has_org_permission(organization_id, 'control.read_secret'))
+    (is_secret = TRUE AND private.can_access_secret_control(organization_id, event_id, id))
     OR (is_secret = FALSE AND (
       private.has_org_permission(organization_id, 'event.read')
       OR EXISTS (
@@ -379,6 +390,21 @@ CREATE POLICY controls_write ON public.controls
   USING (private.has_org_permission(organization_id, 'route.write'))
   WITH CHECK (private.has_org_permission(organization_id, 'route.write'));
 
+CREATE POLICY control_assignments_select ON public.control_assignments
+  FOR SELECT TO authenticated
+  USING (private.is_org_member(organization_id));
+
+CREATE POLICY control_assignments_write ON public.control_assignments
+  FOR ALL TO authenticated
+  USING (
+    private.has_org_permission(organization_id, 'route.write')
+    OR private.has_org_permission(organization_id, 'event.write')
+  )
+  WITH CHECK (
+    private.has_org_permission(organization_id, 'route.write')
+    OR private.has_org_permission(organization_id, 'event.write')
+  );
+
 CREATE POLICY control_windows_select ON public.control_windows
   FOR SELECT TO authenticated
   USING (
@@ -386,7 +412,7 @@ CREATE POLICY control_windows_select ON public.control_windows
       SELECT 1 FROM public.controls c
       WHERE c.id = control_windows.control_id
         AND (
-          (c.is_secret = TRUE AND private.has_org_permission(control_windows.organization_id, 'control.read_secret'))
+          (c.is_secret = TRUE AND private.can_access_secret_control(control_windows.organization_id, control_windows.event_id, c.id))
           OR (c.is_secret = FALSE AND (
             private.has_org_permission(control_windows.organization_id, 'event.read')
             OR EXISTS (
@@ -480,18 +506,34 @@ CREATE POLICY starts_insert ON public.start_records
 CREATE POLICY passages_select ON public.passage_records
   FOR SELECT TO authenticated
   USING (
-    private.has_org_permission(organization_id, 'event.read')
-    OR (
-      rider_id IN (SELECT private.current_user_rider_ids())
-      AND EXISTS (
-        SELECT 1 FROM public.controls c WHERE c.id = passage_records.control_id AND c.is_secret = FALSE
-      )
+    EXISTS (
+      SELECT 1 FROM public.controls c
+      WHERE c.id = passage_records.control_id
+        AND (
+          (c.is_secret = TRUE AND private.can_access_secret_control(passage_records.organization_id, passage_records.event_id, c.id))
+          OR (c.is_secret = FALSE AND (
+            private.has_org_permission(passage_records.organization_id, 'event.read')
+            OR passage_records.rider_id IN (SELECT private.current_user_rider_ids())
+          ))
+        )
     )
   );
 
 CREATE POLICY passages_insert ON public.passage_records
   FOR INSERT TO authenticated
-  WITH CHECK (private.has_org_permission(organization_id, 'operation.passage'));
+  WITH CHECK (
+    private.has_org_permission(organization_id, 'operation.passage')
+    AND EXISTS (
+      SELECT 1 FROM public.controls c
+      WHERE c.id = passage_records.control_id
+        AND c.event_id = passage_records.event_id
+        AND c.organization_id = passage_records.organization_id
+        AND (
+          c.is_secret = FALSE
+          OR private.can_access_secret_control(passage_records.organization_id, passage_records.event_id, c.id)
+        )
+    )
+  );
 
 CREATE POLICY passage_corrections_select ON public.passage_corrections
   FOR SELECT TO authenticated
@@ -608,8 +650,12 @@ CREATE POLICY payments_select ON public.payments
   FOR SELECT TO authenticated
   USING (private.has_org_permission(organization_id, 'finance.read'));
 
-CREATE POLICY payments_write ON public.payments
-  FOR ALL TO authenticated
+CREATE POLICY payments_insert ON public.payments
+  FOR INSERT TO authenticated
+  WITH CHECK (private.has_org_permission(organization_id, 'finance.write'));
+
+CREATE POLICY payments_update ON public.payments
+  FOR UPDATE TO authenticated
   USING (private.has_org_permission(organization_id, 'finance.write'))
   WITH CHECK (private.has_org_permission(organization_id, 'finance.write'));
 
@@ -695,4 +741,154 @@ CREATE POLICY sync_items_select ON public.sync_items
 
 CREATE POLICY sync_items_insert ON public.sync_items
   FOR INSERT TO authenticated
-  WITH CHECK (private.has_org_permission(organization_id, 'operation.passage'));
+  WITH CHECK (
+    private.has_org_permission(organization_id, 'operation.passage')
+    AND EXISTS (
+      SELECT 1 FROM public.sync_batches sb
+      WHERE sb.id = sync_items.batch_id
+        AND sb.organization_id = sync_items.organization_id
+        AND sb.event_id = sync_items.event_id
+        AND sb.submitted_by_user_id = auth.uid()
+    )
+  );
+
+-- ============================================================================
+-- 9. Políticas RLS para Buckets Privados no Supabase Storage (storage.objects)
+--    Convenção obrigatória de path: {organization_id}/{entity_or_event_id}/{filename}
+-- ============================================================================
+
+DO $$
+BEGIN
+  IF to_regclass('storage.objects') IS NOT NULL THEN
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_gpx_select ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_gpx_write ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_evidence_select ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_evidence_write ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_sanction_select ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_sanction_write ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_financial_select ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_financial_write ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_homolog_select ON storage.objects';
+    EXECUTE 'DROP POLICY IF EXISTS rb_storage_homolog_write ON storage.objects';
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_gpx_select ON storage.objects
+        FOR SELECT TO authenticated
+        USING (
+          bucket_id = 'gpx-routes'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND (
+            private.is_org_member(((storage.foldername(name))[1])::uuid)
+            OR EXISTS (
+              SELECT 1 FROM public.files f
+              JOIN public.route_versions rv ON rv.gpx_file_id = f.id
+              JOIN public.events e ON e.id = rv.event_id
+              WHERE f.storage_bucket = 'gpx-routes'
+                AND f.storage_object_path = storage.objects.name
+                AND e.status IN ('published', 'in_operation', 'closed')
+            )
+          )
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_gpx_write ON storage.objects
+        FOR INSERT TO authenticated
+        WITH CHECK (
+          bucket_id = 'gpx-routes'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND private.has_org_permission(((storage.foldername(name))[1])::uuid, 'route.write')
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_evidence_select ON storage.objects
+        FOR SELECT TO authenticated
+        USING (
+          bucket_id = 'control-evidences'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND private.has_org_permission(((storage.foldername(name))[1])::uuid, 'event.read')
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_evidence_write ON storage.objects
+        FOR INSERT TO authenticated
+        WITH CHECK (
+          bucket_id = 'control-evidences'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND (
+            private.has_org_permission(((storage.foldername(name))[1])::uuid, 'operation.passage')
+            OR private.has_org_permission(((storage.foldername(name))[1])::uuid, 'homologation.confirm')
+          )
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_sanction_select ON storage.objects
+        FOR SELECT TO authenticated
+        USING (
+          bucket_id = 'sanction-proofs'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND private.has_org_permission(((storage.foldername(name))[1])::uuid, 'event.read')
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_sanction_write ON storage.objects
+        FOR INSERT TO authenticated
+        WITH CHECK (
+          bucket_id = 'sanction-proofs'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND (
+            private.has_org_permission(((storage.foldername(name))[1])::uuid, 'event.write')
+            OR private.is_saas_admin()
+          )
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_financial_select ON storage.objects
+        FOR SELECT TO authenticated
+        USING (
+          bucket_id = 'financial-receipts'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND private.has_org_permission(((storage.foldername(name))[1])::uuid, 'finance.read')
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_financial_write ON storage.objects
+        FOR INSERT TO authenticated
+        WITH CHECK (
+          bucket_id = 'financial-receipts'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND private.has_org_permission(((storage.foldername(name))[1])::uuid, 'finance.write')
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_homolog_select ON storage.objects
+        FOR SELECT TO authenticated
+        USING (
+          bucket_id = 'homologation-exports'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND (
+            private.has_org_permission(((storage.foldername(name))[1])::uuid, 'homologation.export')
+            OR private.has_org_permission(((storage.foldername(name))[1])::uuid, 'result.read')
+          )
+        );
+    $pol$;
+
+    EXECUTE $pol$
+      CREATE POLICY rb_storage_homolog_write ON storage.objects
+        FOR INSERT TO authenticated
+        WITH CHECK (
+          bucket_id = 'homologation-exports'
+          AND (storage.foldername(name))[1] ~* '^[0-9a-f-]{36}$'
+          AND private.has_org_permission(((storage.foldername(name))[1])::uuid, 'homologation.export')
+        );
+    $pol$;
+  END IF;
+END
+$$;

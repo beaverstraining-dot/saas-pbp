@@ -1,6 +1,6 @@
 -- ============================================================================
--- Teste 003: Isolamento Multi-Tenant via RLS + auth.uid() + Memberships
--- Simula sessões Supabase Auth ('authenticated') com ROLLBACK ao final.
+-- Teste 003: Isolamento Multi-Tenant via RLS + auth.uid() + Memberships + Anon Denial
+-- Simula sessões Supabase Auth ('authenticated' e 'anon') com ROLLBACK ao final.
 -- ============================================================================
 
 BEGIN;
@@ -23,7 +23,6 @@ DECLARE
   v_count INTEGER;
   v_blocked BOOLEAN;
 BEGIN
-  -- 1. Preparar usuários em auth.users e organizações
   INSERT INTO auth.users (id, instance_id, aud, role, email, created_at, updated_at)
   VALUES
     (v_user_a, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'user.a@rotabrevet.test', now(), now()),
@@ -47,7 +46,6 @@ BEGIN
   INSERT INTO public.rule_versions (id, rule_set_id, version_label, effective_from, source_document_url, validation_state, reviewed_by_name, formula_notes)
   VALUES (v_rule_ver, v_rule_set, 'TEST-RLS-v1', DATE '2026-01-01', 'https://example.org', 'confirmed_by_entity', 'Admin', 'Teste');
 
-  -- Dados privados da Organização B (evento draft + inscrição)
   INSERT INTO public.events (id, organization_id, name, context, modality, nominal_distance_km, date_local, start_time_local, capacity, status, rule_version_id)
   VALUES (v_event_b_draft, v_org_b, 'Rascunho Privado Beta', 'brm', 'BRM 300', 300, DATE '2027-03-01', TIME '05:00', 80, 'draft', v_rule_ver);
 
@@ -57,23 +55,31 @@ BEGIN
   INSERT INTO public.registrations (id, organization_id, event_id, rider_id, bib_number, status)
   VALUES (v_reg_b, v_org_b, v_event_b_draft, v_rider_b, '301', 'confirmed');
 
+  -- 1. Role anon não possui acesso às tabelas de public
+  EXECUTE 'SET LOCAL ROLE anon';
+  v_blocked := FALSE;
+  BEGIN
+    SELECT count(*) INTO v_count FROM public.organizations;
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 003.0: Role anon conseguiu consultar public.organizations.'; END IF;
+  EXECUTE 'RESET ROLE';
+
   -- 2. Assumir sessão do Usuário A (Org Alpha)
   EXECUTE 'SET LOCAL ROLE authenticated';
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a::text, 'role', 'authenticated')::text, true);
 
-  -- Org A não pode consultar eventos draft ou inscrições de Org B
   SELECT count(*) INTO v_count FROM public.events WHERE id = v_event_b_draft;
   IF v_count <> 0 THEN RAISE EXCEPTION 'FALHA 003.1: Org A visualizou evento draft privado de Org B.'; END IF;
 
   SELECT count(*) INTO v_count FROM public.registrations WHERE organization_id = v_org_b;
   IF v_count <> 0 THEN RAISE EXCEPTION 'FALHA 003.2: Org A visualizou inscrições de Org B.'; END IF;
 
-  -- Org A não pode alterar evento de Org B
   UPDATE public.events SET name = 'Invadido' WHERE id = v_event_b_draft;
   GET DIAGNOSTICS v_count = ROW_COUNT;
   IF v_count <> 0 THEN RAISE EXCEPTION 'FALHA 003.3: Org A alterou evento de Org B.'; END IF;
 
-  -- Org A não pode inserir evento vinculado a Org B
   v_blocked := FALSE;
   BEGIN
     INSERT INTO public.events (organization_id, name, context, modality, nominal_distance_km, date_local, start_time_local, capacity, rule_version_id)
@@ -88,7 +94,7 @@ BEGIN
   SELECT count(*) INTO v_count FROM public.events WHERE id = v_event_b_draft;
   IF v_count <> 0 THEN RAISE EXCEPTION 'FALHA 003.5: Usuário sem membership acessou evento privado.'; END IF;
 
-  -- 4. Suspender membership do Usuário A deve revogar acesso imediatamente
+  -- 4. Suspender membership do Usuário A revoga acesso imediatamente
   EXECUTE 'RESET ROLE';
   UPDATE public.memberships SET status = 'suspended' WHERE id = v_mem_a;
 
@@ -104,8 +110,25 @@ BEGIN
   END;
   IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 003.6: Usuário com membership suspensa manteve acesso de escrita.'; END IF;
 
+  -- 5. Desativar organização revoga permissões mesmo para membership ativa
   EXECUTE 'RESET ROLE';
-  RAISE NOTICE 'PASSOU 003: Isolamento multi-tenant e revogação por suspensão verificados.';
+  UPDATE public.memberships SET status = 'active' WHERE id = v_mem_a;
+  UPDATE public.organizations SET is_active = FALSE WHERE id = v_org_a;
+
+  EXECUTE 'SET LOCAL ROLE authenticated';
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_a::text, 'role', 'authenticated')::text, true);
+
+  v_blocked := FALSE;
+  BEGIN
+    INSERT INTO public.events (organization_id, name, context, modality, nominal_distance_km, date_local, start_time_local, capacity, rule_version_id)
+    VALUES (v_org_a, 'Tentativa Org Inativa', 'brm', 'BRM 200', 200, DATE '2027-05-01', TIME '06:00', 100, v_rule_ver);
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 003.7: Organização inativa manteve permissão de escrita.'; END IF;
+
+  EXECUTE 'RESET ROLE';
+  RAISE NOTICE 'PASSOU 003: Isolamento multi-tenant, anon denial, suspensão e desativação de organização verificados.';
 END
 $$;
 

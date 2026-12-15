@@ -44,7 +44,34 @@ export interface BootstrapData {
   };
 }
 
+export interface VerifiedMembershipSummary {
+  membershipId: string;
+  organizationId: string;
+  organizationName: string;
+  organizationSlug: string;
+  roleCode: string;
+  uiRole: UserRole;
+  permissions: string[];
+  allowBrm: boolean;
+  authorizationStatus: string;
+}
+
+export interface AuthMeResponse {
+  user: {
+    id: string;
+    email: string;
+    fullName: string;
+  };
+  isSaasAdmin: boolean;
+  linkedRiderId: string | null;
+  memberships: VerifiedMembershipSummary[];
+  activeOrganizationId: string | null;
+  effectiveRole: UserRole;
+  permissions: string[];
+}
+
 export interface ApiSession {
+  accessToken: string;
   tenantId: string;
   role: UserRole;
   actorName: string;
@@ -57,10 +84,15 @@ export async function apiRequest<T>(
   options: RequestInit = {},
 ): Promise<T> {
   const headers = new Headers(options.headers);
-  headers.set('x-tenant-id', session.tenantId);
-  headers.set('x-actor-role', session.role);
-  headers.set('x-actor-name', session.actorName);
-  headers.set('x-device-id', session.deviceId);
+  if (session.accessToken) {
+    headers.set('Authorization', `Bearer ${session.accessToken}`);
+  }
+  if (session.tenantId) {
+    headers.set('x-organization-id', session.tenantId);
+  }
+  if (session.deviceId) {
+    headers.set('x-device-id', session.deviceId);
+  }
 
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');

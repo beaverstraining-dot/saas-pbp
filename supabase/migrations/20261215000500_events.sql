@@ -92,6 +92,10 @@ CREATE TRIGGER trg_guard_event_integrity
   BEFORE INSERT OR UPDATE ON public.events
   FOR EACH ROW EXECUTE FUNCTION private.guard_event_integrity();
 
+CREATE TRIGGER trg_events_actor_uid
+  BEFORE INSERT ON public.events
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_created_by_uid();
+
 -- Autorização e sanção comprovável do evento (ACP / Randonneurs Brasil / Local)
 -- A aplicação não cria códigos ACP por conta própria (RN-002).
 CREATE TABLE public.event_authorizations (

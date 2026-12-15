@@ -29,6 +29,10 @@ CREATE TRIGGER trg_audit_logs_append_only
   BEFORE UPDATE OR DELETE ON public.audit_logs
   FOR EACH ROW EXECUTE FUNCTION private.prevent_append_only_mutation();
 
+CREATE TRIGGER trg_audit_logs_actor_uid
+  BEFORE INSERT ON public.audit_logs
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_actor_log_uid();
+
 -- Dispositivos autorizados para operação offline em campo (Seção 7.2: permite revogação)
 CREATE TABLE public.devices (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -54,12 +58,14 @@ CREATE TABLE public.sync_batches (
   organization_id UUID NOT NULL,
   event_id UUID NOT NULL,
   device_id UUID NOT NULL,
+  idempotency_key TEXT NOT NULL DEFAULT gen_random_uuid()::text,
   submitted_by_user_id UUID NOT NULL REFERENCES auth.users(id),
   item_count INTEGER NOT NULL CHECK (item_count >= 0),
   batch_status TEXT NOT NULL DEFAULT 'processed'
     CHECK (batch_status IN ('received', 'processed', 'processed_with_conflicts', 'rejected_revoked_device')),
   received_at_utc TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
   UNIQUE (organization_id, event_id, id),
+  UNIQUE (organization_id, idempotency_key),
   CONSTRAINT fk_sync_batch_event
     FOREIGN KEY (organization_id, event_id)
     REFERENCES public.events(organization_id, id)
@@ -71,6 +77,10 @@ CREATE TABLE public.sync_batches (
 );
 
 CREATE INDEX idx_sync_batches_event ON public.sync_batches (event_id, received_at_utc DESC);
+
+CREATE TRIGGER trg_sync_batches_actor_uid
+  BEFORE INSERT ON public.sync_batches
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_submitted_by_uid();
 
 -- Itens individuais de sincronização com rastreabilidade de conflito e idempotência
 CREATE TABLE public.sync_items (

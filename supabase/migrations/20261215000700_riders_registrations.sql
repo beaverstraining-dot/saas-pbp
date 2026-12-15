@@ -16,6 +16,11 @@ CREATE TABLE public.registrations (
   payment_status TEXT NOT NULL DEFAULT 'not_applicable_brm'
     CHECK (payment_status IN ('not_applicable_brm', 'pending', 'paid', 'partially_paid', 'refunded')),
   fee_cents INTEGER NOT NULL DEFAULT 0 CHECK (fee_cents >= 0),
+  discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+  is_courtesy BOOLEAN NOT NULL DEFAULT FALSE,
+  exemption_reason TEXT,
+  waitlist_position INTEGER CHECK (waitlist_position IS NULL OR waitlist_position > 0),
+  terms_accepted_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
   created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
   -- Impede inscrição duplicada do mesmo ciclista no mesmo evento
@@ -36,8 +41,8 @@ CREATE TRIGGER trg_registrations_updated_at
   BEFORE UPDATE ON public.registrations
   FOR EACH ROW EXECUTE FUNCTION private.set_updated_at();
 
--- Trigger para impedir taxa ou payment_status comercial em inscrições de eventos BRM (RN-018)
-CREATE OR REPLACE FUNCTION private.guard_registration_brm_rules()
+-- Trigger para garantir integridade tarifária BRM (RN-018) e bloqueio de fraude em autoinscrição amadora
+CREATE OR REPLACE FUNCTION private.guard_registration_integrity()
 RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -45,25 +50,50 @@ SET search_path = ''
 AS $$
 DECLARE
   v_context TEXT;
+  v_amateur_fee INTEGER;
 BEGIN
-  SELECT e.context INTO v_context
+  SELECT e.context, e.amateur_fee_cents
+    INTO v_context, v_amateur_fee
   FROM public.events e
   WHERE e.id = NEW.event_id;
 
-  IF v_context = 'brm' AND (NEW.fee_cents <> 0 OR NEW.payment_status <> 'not_applicable_brm') THEN
-    RAISE EXCEPTION 'RN-018: Inscrição BRM não pode possuir taxa SaaS ou cobrança comercial habilitada.'
-      USING ERRCODE = '23514';
+  IF v_context = 'brm' THEN
+    IF NEW.fee_cents <> 0 OR NEW.discount_cents <> 0 OR NEW.is_courtesy <> FALSE OR NEW.payment_status <> 'not_applicable_brm' THEN
+      RAISE EXCEPTION 'RN-018: Inscrição BRM não pode possuir taxa SaaS, desconto comercial ou cobrança habilitada.'
+        USING ERRCODE = '23514';
+    END IF;
+  ELSIF v_context = 'amateur' THEN
+    IF NEW.discount_cents > NEW.fee_cents THEN
+      RAISE EXCEPTION 'Desconto (%) não pode superar o valor da taxa (%).', NEW.discount_cents, NEW.fee_cents
+        USING ERRCODE = '23514';
+    END IF;
+
+    -- Autoinscrição do ciclista não pode adulterar taxa, cortesia ou status de pagamento
+    IF auth.uid() IS NOT NULL AND NOT private.has_org_permission(NEW.organization_id, 'registration.write') THEN
+      NEW.fee_cents := v_amateur_fee;
+      NEW.discount_cents := 0;
+      NEW.is_courtesy := FALSE;
+      NEW.exemption_reason := NULL;
+      IF v_amateur_fee = 0 THEN
+        NEW.payment_status := 'paid';
+      ELSE
+        NEW.payment_status := 'pending';
+      END IF;
+      IF NEW.status NOT IN ('pre_registered', 'waitlist') THEN
+        NEW.status := 'pre_registered';
+      END IF;
+    END IF;
   END IF;
 
   RETURN NEW;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION private.guard_registration_brm_rules() FROM PUBLIC;
+REVOKE ALL ON FUNCTION private.guard_registration_integrity() FROM PUBLIC;
 
-CREATE TRIGGER trg_guard_registration_brm_rules
+CREATE TRIGGER trg_guard_registration_integrity
   BEFORE INSERT OR UPDATE ON public.registrations
-  FOR EACH ROW EXECUTE FUNCTION private.guard_registration_brm_rules();
+  FOR EACH ROW EXECUTE FUNCTION private.guard_registration_integrity();
 
 -- Consentimentos LGPD granulares vinculados à inscrição (Seção 12)
 CREATE TABLE public.registration_consents (
@@ -114,6 +144,10 @@ CREATE TABLE public.checkins (
 
 CREATE INDEX idx_checkins_event ON public.checkins (event_id);
 
+CREATE TRIGGER trg_checkins_actor_uid
+  BEFORE INSERT ON public.checkins
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_operator_uid();
+
 -- Registro oficial de largada (RF-012)
 CREATE TABLE public.start_records (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -134,3 +168,7 @@ CREATE TABLE public.start_records (
 );
 
 CREATE INDEX idx_start_records_event ON public.start_records (event_id, official_start_utc);
+
+CREATE TRIGGER trg_start_records_actor_uid
+  BEFORE INSERT ON public.start_records
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_operator_uid();

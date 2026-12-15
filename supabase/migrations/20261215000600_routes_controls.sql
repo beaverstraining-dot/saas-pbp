@@ -10,13 +10,15 @@ CREATE TABLE public.files (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE RESTRICT,
   file_category TEXT NOT NULL CHECK (file_category IN (
-    'gpx_route', 'sanction_proof', 'control_evidence', 'homologation_export', 'rider_document'
+    'gpx_route', 'sanction_proof', 'control_evidence', 'homologation_export', 'rider_document', 'financial_receipt'
   )),
-  storage_bucket TEXT NOT NULL,
-  storage_object_path TEXT NOT NULL,
+  storage_bucket TEXT NOT NULL CHECK (storage_bucket IN (
+    'gpx-routes', 'control-evidences', 'sanction-proofs', 'financial-receipts', 'homologation-exports'
+  )),
+  storage_object_path TEXT NOT NULL CHECK (char_length(trim(storage_object_path)) >= 5),
   original_file_name TEXT NOT NULL,
   mime_type TEXT NOT NULL,
-  byte_size BIGINT NOT NULL CHECK (byte_size > 0),
+  byte_size BIGINT NOT NULL CHECK (byte_size > 0 AND byte_size <= 52428800),
   sha256_checksum TEXT NOT NULL CHECK (sha256_checksum ~ '^[a-fA-F0-9]{64}$'),
   uploaded_by_user_id UUID REFERENCES auth.users(id),
   retention_until DATE,
@@ -26,6 +28,29 @@ CREATE TABLE public.files (
 );
 
 CREATE INDEX idx_files_org_category ON public.files (organization_id, file_category);
+
+CREATE TRIGGER trg_files_actor_uid
+  BEFORE INSERT ON public.files
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_uploaded_by_uid();
+
+-- Provisionamento idempotente dos buckets privados no Supabase Storage (sem alterar DDL gerenciada)
+DO $$
+BEGIN
+  IF to_regclass('storage.buckets') IS NOT NULL THEN
+    INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+    VALUES
+      ('gpx-routes', 'gpx-routes', FALSE, 15728640, ARRAY['application/gpx+xml', 'application/xml', 'text/xml', 'application/octet-stream']),
+      ('control-evidences', 'control-evidences', FALSE, 10485760, ARRAY['image/jpeg', 'image/png', 'image/webp', 'application/pdf']),
+      ('sanction-proofs', 'sanction-proofs', FALSE, 10485760, ARRAY['application/pdf', 'image/jpeg', 'image/png']),
+      ('financial-receipts', 'financial-receipts', FALSE, 10485760, ARRAY['application/pdf', 'image/jpeg', 'image/png']),
+      ('homologation-exports', 'homologation-exports', FALSE, 10485760, ARRAY['text/csv', 'application/csv', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'text/plain'])
+    ON CONFLICT (id) DO UPDATE
+      SET public = FALSE,
+          file_size_limit = EXCLUDED.file_size_limit,
+          allowed_mime_types = EXCLUDED.allowed_mime_types;
+  END IF;
+END
+$$;
 
 -- Vincula comprovante documental de autorização de evento à tabela files
 ALTER TABLE public.event_authorizations
@@ -121,6 +146,7 @@ CREATE TABLE public.controls (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL,
   event_id UUID NOT NULL,
+  route_version_id UUID,
   order_index INTEGER NOT NULL CHECK (order_index >= 1),
   name TEXT NOT NULL,
   location_label TEXT NOT NULL,
@@ -141,6 +167,10 @@ CREATE TABLE public.controls (
     FOREIGN KEY (organization_id, event_id)
     REFERENCES public.events(organization_id, id)
     ON DELETE CASCADE,
+  CONSTRAINT fk_controls_route_version
+    FOREIGN KEY (organization_id, event_id, route_version_id)
+    REFERENCES public.route_versions(organization_id, event_id, id)
+    ON DELETE SET NULL,
   CONSTRAINT chk_secret_control_flag CHECK (
     (control_type <> 'controle_secreto') OR (is_secret = TRUE)
   )
@@ -148,6 +178,71 @@ CREATE TABLE public.controls (
 
 CREATE INDEX idx_controls_event ON public.controls (event_id, order_index);
 CREATE INDEX idx_controls_geog_gist ON public.controls USING GIST (location_geog);
+
+-- Alocação específica de fiscais/membros a pontos de controle (exigida para controles secretos)
+CREATE TABLE public.control_assignments (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL,
+  event_id UUID NOT NULL,
+  control_id UUID NOT NULL,
+  membership_id UUID NOT NULL,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  assigned_by_user_id UUID REFERENCES auth.users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  UNIQUE (control_id, membership_id),
+  CONSTRAINT fk_control_assign_control
+    FOREIGN KEY (organization_id, event_id, control_id)
+    REFERENCES public.controls(organization_id, event_id, id)
+    ON DELETE CASCADE,
+  CONSTRAINT fk_control_assign_membership
+    FOREIGN KEY (organization_id, membership_id)
+    REFERENCES public.memberships(organization_id, id)
+    ON DELETE CASCADE
+);
+
+CREATE INDEX idx_control_assignments_event ON public.control_assignments (event_id, control_id, is_active);
+CREATE INDEX idx_control_assignments_membership ON public.control_assignments (membership_id, is_active);
+
+-- Verifica se usuário autenticado pode ler/operar controle secreto (governança do evento OU atribuição explícita)
+CREATE OR REPLACE FUNCTION private.can_access_secret_control(
+  p_organization_id UUID,
+  p_event_id UUID,
+  p_control_id UUID
+)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+  SELECT
+    private.has_org_permission(p_organization_id, 'control.read_secret')
+    AND (
+      EXISTS (
+        SELECT 1
+        FROM public.memberships m
+        JOIN public.roles r ON r.id = m.role_id
+        WHERE m.organization_id = p_organization_id
+          AND m.user_id = auth.uid()
+          AND m.status = 'active'
+          AND r.code IN ('org_admin', 'event_director', 'results_officer')
+      )
+      OR EXISTS (
+        SELECT 1
+        FROM public.control_assignments ca
+        JOIN public.memberships m ON m.id = ca.membership_id
+        WHERE ca.organization_id = p_organization_id
+          AND ca.event_id = p_event_id
+          AND ca.control_id = p_control_id
+          AND ca.is_active = TRUE
+          AND m.user_id = auth.uid()
+          AND m.status = 'active'
+      )
+    );
+$$;
+
+REVOKE ALL ON FUNCTION private.can_access_secret_control(UUID, UUID, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION private.can_access_secret_control(UUID, UUID, UUID) TO authenticated;
 
 -- Janelas calculadas por versão de regra (RF-009)
 CREATE TABLE public.control_windows (

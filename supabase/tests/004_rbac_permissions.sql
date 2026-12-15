@@ -1,5 +1,5 @@
 -- ============================================================================
--- Teste 004: Verificação de Permissões RBAC por Papel Organizacional
+-- Teste 004: RBAC Base, Papéis Customizáveis (organization_role_permissions) e Anti-Spoofing
 -- Executa dentro de transação com ROLLBACK ao final.
 -- ============================================================================
 
@@ -10,10 +10,14 @@ DECLARE
   v_user_auditor UUID := gen_random_uuid();
   v_user_fiscal UUID := gen_random_uuid();
   v_user_results UUID := gen_random_uuid();
+  v_user_custom_fiscal UUID := gen_random_uuid();
   v_org UUID := gen_random_uuid();
   v_role_auditor UUID;
   v_role_fiscal UUID;
   v_role_results UUID;
+  v_org_role_custom UUID := gen_random_uuid();
+  v_perm_event_read UUID;
+  v_perm_event_write UUID;
   v_rule_set UUID := gen_random_uuid();
   v_rule_ver UUID := gen_random_uuid();
   v_event UUID := gen_random_uuid();
@@ -22,25 +26,37 @@ DECLARE
   v_reg UUID := gen_random_uuid();
   v_blocked BOOLEAN;
   v_count INTEGER;
+  v_recorded_uid UUID;
 BEGIN
   INSERT INTO auth.users (id, instance_id, aud, role, email, created_at, updated_at)
   VALUES
     (v_user_auditor, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'auditor@rbac.test', now(), now()),
     (v_user_fiscal, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'fiscal@rbac.test', now(), now()),
-    (v_user_results, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'results@rbac.test', now(), now());
+    (v_user_results, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'results@rbac.test', now(), now()),
+    (v_user_custom_fiscal, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'customfiscal@rbac.test', now(), now());
 
   SELECT id INTO v_role_auditor FROM public.roles WHERE code = 'auditor';
   SELECT id INTO v_role_fiscal FROM public.roles WHERE code = 'control_fiscal';
   SELECT id INTO v_role_results FROM public.roles WHERE code = 'results_officer';
+  SELECT id INTO v_perm_event_read FROM public.permissions WHERE code = 'event.read';
+  SELECT id INTO v_perm_event_write FROM public.permissions WHERE code = 'event.write';
 
   INSERT INTO public.organizations (id, slug, name, city_state, acp_code, authorization_status, allow_brm, contact_email)
   VALUES (v_org, 'org-rbac-test', 'Clube RBAC', 'SP', '552001', 'authorized_brm', TRUE, 'rbac@test.br');
 
-  INSERT INTO public.memberships (organization_id, user_id, role_id, status)
+  -- Papel customizado que restringe um fiscal para apenas event.read (sobrepõe role_permissions)
+  INSERT INTO public.organization_roles (id, organization_id, role_id, display_name, is_active)
+  VALUES (v_org_role_custom, v_org, v_role_fiscal, 'Fiscal Somente Leitura', TRUE);
+
+  INSERT INTO public.organization_role_permissions (organization_id, organization_role_id, permission_id)
+  VALUES (v_org, v_org_role_custom, v_perm_event_read);
+
+  INSERT INTO public.memberships (organization_id, user_id, role_id, organization_role_id, status)
   VALUES
-    (v_org, v_user_auditor, v_role_auditor, 'active'),
-    (v_org, v_user_fiscal, v_role_fiscal, 'active'),
-    (v_org, v_user_results, v_role_results, 'active');
+    (v_org, v_user_auditor, v_role_auditor, NULL, 'active'),
+    (v_org, v_user_fiscal, v_role_fiscal, NULL, 'active'),
+    (v_org, v_user_results, v_role_results, NULL, 'active'),
+    (v_org, v_user_custom_fiscal, v_role_fiscal, v_org_role_custom, 'active');
 
   INSERT INTO public.rule_sets (id, authority_name, scope, code, name, description)
   VALUES (v_rule_set, 'ACP', 'BRM', 'TEST-RBAC-BRM', 'Regra RBAC', 'Teste');
@@ -59,7 +75,7 @@ BEGIN
   INSERT INTO public.registrations (id, organization_id, event_id, rider_id, bib_number, status)
   VALUES (v_reg, v_org, v_event, v_rider, '101', 'confirmed');
 
-  -- 1. Auditor: pode ler eventos, NÃO pode criar evento nem registrar passagem
+  -- 1. Auditor: pode ler eventos, NÃO pode registrar passagem
   EXECUTE 'SET LOCAL ROLE authenticated';
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_auditor::text, 'role', 'authenticated')::text, true);
 
@@ -80,8 +96,22 @@ BEGIN
   END;
   IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.2: Auditor conseguiu registrar passagem.'; END IF;
 
-  -- 2. Fiscal de Controle: pode registrar passagem, NÃO pode confirmar homologação nem aprovar resultado
+  -- 2. Fiscal de Controle padrão: pode registrar passagem e trigger força recorded_by_user_id = auth.uid()
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_fiscal::text, 'role', 'authenticated')::text, true);
+
+  v_blocked := FALSE;
+  BEGIN
+    INSERT INTO public.passage_records (
+      idempotency_key, organization_id, event_id, control_id, rider_id, bib_number,
+      device_timestamp_utc, event_timezone, origin, recorded_by_user_id, recorded_by_name, device_id_label, evidence_type
+    ) VALUES (
+      'rbac-spoof-pas', v_org, v_event, v_ctrl, v_rider, '101',
+      now(), 'America/Sao_Paulo', 'qr_scan', v_user_results, 'Spoof', 'APP-01', 'qr_digital'
+    );
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.2b: Fiscal conseguiu falsificar recorded_by_user_id.'; END IF;
 
   INSERT INTO public.passage_records (
     idempotency_key, organization_id, event_id, control_id, rider_id, bib_number,
@@ -91,16 +121,29 @@ BEGIN
     now(), 'America/Sao_Paulo', 'qr_scan', 'Fiscal', 'APP-01', 'qr_digital'
   );
 
+  SELECT recorded_by_user_id INTO v_recorded_uid
+  FROM public.passage_records WHERE idempotency_key = 'rbac-fiscal-pas';
+  IF v_recorded_uid IS DISTINCT FROM v_user_fiscal THEN
+    RAISE EXCEPTION 'FALHA 004.2c: Trigger não preencheu recorded_by_user_id com auth.uid().';
+  END IF;
+
+  -- 3. Override organization_role_permissions impede fiscal customizado de operar passagens
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_custom_fiscal::text, 'role', 'authenticated')::text, true);
   v_blocked := FALSE;
   BEGIN
-    INSERT INTO public.result_versions (organization_id, event_id, rider_id, registration_id, version_number, rule_version_id, result_stage, operational_outcome, max_allowed_minutes)
-    VALUES (v_org, v_event, v_rider, v_reg, 1, v_rule_ver, 'validated_by_organizer', 'finished', 810);
+    INSERT INTO public.passage_records (
+      idempotency_key, organization_id, event_id, control_id, rider_id, bib_number,
+      device_timestamp_utc, event_timezone, origin, recorded_by_name, device_id_label, evidence_type
+    ) VALUES (
+      'rbac-custom-pas', v_org, v_event, v_ctrl, v_rider, '101',
+      now(), 'America/Sao_Paulo', 'qr_scan', 'Custom', 'APP-02', 'qr_digital'
+    );
   EXCEPTION WHEN insufficient_privilege THEN
     v_blocked := TRUE;
   END;
-  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.3: Fiscal conseguiu validar resultado.'; END IF;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.3: Sobreposição organization_role_permissions não bloqueou operation.passage.'; END IF;
 
-  -- 3. Responsável por Resultados: pode revisar resultado, NÃO pode criar membership
+  -- 4. Responsável por Resultados: pode revisar resultado, NÃO pode criar membership
   PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_results::text, 'role', 'authenticated')::text, true);
 
   INSERT INTO public.result_versions (organization_id, event_id, rider_id, registration_id, version_number, rule_version_id, result_stage, operational_outcome, max_allowed_minutes)
@@ -115,8 +158,19 @@ BEGIN
   END;
   IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.4: Responsável por resultados conseguiu gerenciar memberships.'; END IF;
 
+  -- 5. Usuário não pode atribuir permissão superior ao próprio organization_role
   EXECUTE 'RESET ROLE';
-  RAISE NOTICE 'PASSOU 004: Permissões RBAC por papel organizacional verificadas.';
+  v_blocked := FALSE;
+  BEGIN
+    -- Simula member tentando inserir permissão incompatível via role_id inconsistente em memberships
+    INSERT INTO public.memberships (organization_id, user_id, role_id, organization_role_id, status)
+    VALUES (v_org, gen_random_uuid(), v_role_results, v_org_role_custom, 'active');
+  EXCEPTION WHEN check_violation THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.5: Permitiu inconsistência entre role_id e organization_role_id.'; END IF;
+
+  RAISE NOTICE 'PASSOU 004: Permissões RBAC base, overrides customizados, anti-spoofing e consistência validados.';
 END
 $$;
 

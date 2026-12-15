@@ -54,6 +54,45 @@ CREATE TRIGGER trg_passage_records_append_only
   BEFORE UPDATE OR DELETE ON public.passage_records
   FOR EACH ROW EXECUTE FUNCTION private.prevent_append_only_mutation();
 
+CREATE TRIGGER trg_passage_records_actor_uid
+  BEFORE INSERT ON public.passage_records
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_recorded_by_uid();
+
+-- RF-014: Impede registro em controle secreto por fiscal não atribuído ao controle
+CREATE OR REPLACE FUNCTION private.guard_passage_secret_control()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_is_secret BOOLEAN;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT c.is_secret INTO v_is_secret
+  FROM public.controls c
+  WHERE c.id = NEW.control_id
+    AND c.event_id = NEW.event_id
+    AND c.organization_id = NEW.organization_id;
+
+  IF COALESCE(v_is_secret, FALSE) AND NOT private.can_access_secret_control(NEW.organization_id, NEW.event_id, NEW.control_id) THEN
+    RAISE EXCEPTION 'RF-014: Acesso restrito ao controle secreto; fiscal não atribuído a este ponto.'
+      USING ERRCODE = '42501';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION private.guard_passage_secret_control() FROM PUBLIC;
+
+CREATE TRIGGER trg_guard_passage_secret_control
+  BEFORE INSERT ON public.passage_records
+  FOR EACH ROW EXECUTE FUNCTION private.guard_passage_secret_control();
+
 -- Retificações auditadas de passagem sem apagar ou sobrescrever o registro original (RN-008 / RN-015)
 CREATE TABLE public.passage_corrections (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -85,6 +124,10 @@ CREATE TRIGGER trg_passage_corrections_append_only
   BEFORE UPDATE OR DELETE ON public.passage_corrections
   FOR EACH ROW EXECUTE FUNCTION private.prevent_append_only_mutation();
 
+CREATE TRIGGER trg_passage_corrections_actor_uid
+  BEFORE INSERT ON public.passage_corrections
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_corrected_by_uid();
+
 -- Ocorrências e infrações em prova (RF-016)
 CREATE TABLE public.incidents (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -115,6 +158,10 @@ CREATE TABLE public.incidents (
 
 CREATE INDEX idx_incidents_event ON public.incidents (event_id, recorded_at_utc DESC);
 
+CREATE TRIGGER trg_incidents_actor_uid
+  BEFORE INSERT ON public.incidents
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_recorded_by_uid();
+
 -- Registro de abandono / DNF (RF-015)
 CREATE TABLE public.abandonments (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -134,3 +181,7 @@ CREATE TABLE public.abandonments (
 );
 
 CREATE INDEX idx_abandonments_event ON public.abandonments (event_id);
+
+CREATE TRIGGER trg_abandonments_actor_uid
+  BEFORE INSERT ON public.abandonments
+  FOR EACH ROW EXECUTE FUNCTION private.enforce_recorded_by_uid();

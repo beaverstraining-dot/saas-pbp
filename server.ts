@@ -1,5 +1,7 @@
-import express from 'express';
+import 'dotenv/config';
+import crypto from 'node:crypto';
 import path from 'node:path';
+import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
   buildEventStartUtc,
@@ -8,189 +10,1329 @@ import {
   formatMinutesToDuration,
   getBrmMaxMinutes,
 } from './src/shared/brmRules.ts';
-import { parseGpxXml } from './src/shared/gpxParser.ts';
-import { evaluateRiderQualification } from './src/shared/qualification.ts';
+import { buildRouteEwkt, parseGpxXml } from './src/shared/gpxParser.ts';
+import {
+  evaluateRiderQualification,
+  type QualificationEditionConfig,
+} from './src/shared/qualification.ts';
 import type {
+  AbandonmentRecord,
+  AuditLog,
+  CheckinRecord,
+  ControlPoint,
   ControlType,
   CyclingEvent,
   EventContext,
   EventModality,
   EvidenceRequirement,
+  FinancialLedgerEntry,
+  HomologationStatus,
+  HomologationSubmission,
+  IncidentRecord,
   InternalResultStatus,
   PassageRecord,
+  Registration,
   ResultCalculation,
+  ResultRevision,
+  RiderProfile,
+  RouteCoordinate,
+  RouteVersion,
+  RuleValidationState,
+  RuleVersion,
+  StartWaveRecord,
+  Tenant,
   UserRole,
 } from './src/shared/types.ts';
-import { getStore, saveStore, uid } from './src/server/store.ts';
+import {
+  assertOrgPermission,
+  assertPermission,
+  getSupabaseAdmin,
+  getSupabasePublicConfig,
+  HttpError,
+  resolveAuthenticatedContext,
+  type AuthenticatedContext,
+} from './src/server/supabase.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 
-function getActorContext(req: express.Request): {
-  tenantId: string;
-  actorName: string;
-  actorRole: UserRole;
-  deviceId: string;
-} {
-  const tenantId = String(req.headers['x-tenant-id'] || 'tenant-audax-sp');
-  const actorRole = String(req.headers['x-actor-role'] || 'organizer') as UserRole;
-  const actorName = String(req.headers['x-actor-name'] || 'Usuário Operacional');
-  const deviceId = String(req.headers['x-device-id'] || 'WEB-BROWSER');
-  return { tenantId, actorName, actorRole, deviceId };
+// In-memory LRU-style cache for parsed GPX preview coordinates & CSV exports (sourced from Private Storage)
+const gpxPreviewCache = new Map<string, RouteCoordinate[]>();
+const csvPayloadCache = new Map<string, string>();
+
+function sha256Hex(content: string): string {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
 }
 
-function appendAudit(params: {
-  tenantId: string;
-  actorName: string;
-  actorRole: UserRole;
+function sendError(res: Response, err: unknown, fallbackMessage: string) {
+  if (err instanceof HttpError) {
+    res.status(err.status).json({ error: err.message });
+    return;
+  }
+  const msg = err instanceof Error ? err.message : fallbackMessage;
+  console.error(`[RotaBrevet API Error] ${fallbackMessage}:`, msg);
+  res.status(500).json({ error: msg || fallbackMessage });
+}
+
+function mapRuleVersionRow(
+  rv: Record<string, unknown>,
+  ruleSet: Record<string, unknown> | null,
+  params: Array<Record<string, unknown>>,
+): RuleVersion {
+  const paramByKey = new Map(params.map((p) => [String(p.param_key), p]));
+  const distancesRaw = paramByKey.get('distances_km')?.json_value;
+  const maxHoursRaw = paramByKey.get('max_hours_by_distance')?.json_value;
+  const minAgeRaw = paramByKey.get('min_age_years')?.numeric_value;
+  const startTolRaw = paramByKey.get('start_tolerance_minutes')?.numeric_value;
+
+  const distancesKm = Array.isArray(distancesRaw)
+    ? distancesRaw.map(Number).filter((n) => Number.isFinite(n))
+    : [200, 300, 400, 600, 1000];
+  const maxHoursByDistance =
+    maxHoursRaw && typeof maxHoursRaw === 'object' && !Array.isArray(maxHoursRaw)
+      ? Object.fromEntries(
+          Object.entries(maxHoursRaw as Record<string, unknown>).map(([k, v]) => [k, Number(v)]),
+        )
+      : { '200': 13.5, '300': 20, '400': 27, '600': 40, '1000': 75 };
+
+  return {
+    id: String(rv.id),
+    authorityName: (ruleSet?.authority_name || 'ACP') as RuleVersion['authorityName'],
+    scope: (ruleSet?.scope || 'BRM') as RuleVersion['scope'],
+    versionLabel: String(rv.version_label),
+    language: String(rv.language || 'pt-BR'),
+    publishedAt: String(rv.published_at),
+    effectiveFrom: String(rv.effective_from),
+    effectiveUntil: rv.effective_until ? String(rv.effective_until) : null,
+    sourceUrl: String(rv.source_document_url || ''),
+    validationState: String(rv.validation_state || 'draft') as RuleValidationState,
+    reviewedBy: String(rv.reviewed_by_name || ''),
+    reviewedAt: rv.reviewed_at ? String(rv.reviewed_at) : String(rv.published_at),
+    parameters: {
+      distancesKm,
+      maxHoursByDistance,
+      minAgeYears: minAgeRaw != null ? Number(minAgeRaw) : 18,
+      startToleranceMinutes: startTolRaw != null ? Number(startTolRaw) : 60,
+      formulaNotes: String(rv.formula_notes || ''),
+    },
+  };
+}
+
+function mapStageOutcomeToInternalStatus(stage: string, outcome: string): InternalResultStatus {
+  if (outcome === 'dnf' || outcome === 'otb') return 'dnf';
+  if (outcome === 'dsq') return 'dsq';
+  if (stage === 'rectified_by_organizer') return 'rectified';
+  if (stage === 'validated_by_organizer') return 'approved_by_organizer';
+  return 'pending';
+}
+
+function mapInternalStatusToStageOutcome(status: InternalResultStatus): {
+  stage: 'preliminary_operational' | 'validated_by_organizer' | 'rectified_by_organizer';
+  outcome: 'pending' | 'finished' | 'dnf' | 'dsq';
+} {
+  if (status === 'approved_by_organizer') {
+    return { stage: 'validated_by_organizer', outcome: 'finished' };
+  }
+  if (status === 'rectified') {
+    return { stage: 'rectified_by_organizer', outcome: 'finished' };
+  }
+  if (status === 'dnf') {
+    return { stage: 'validated_by_organizer', outcome: 'dnf' };
+  }
+  if (status === 'dsq') {
+    return { stage: 'validated_by_organizer', outcome: 'dsq' };
+  }
+  return { stage: 'preliminary_operational', outcome: 'pending' };
+}
+
+function coordsFromGeoJsonGeometry(geom: unknown): RouteCoordinate[] {
+  if (!geom || typeof geom !== 'object') return [];
+  const rec = geom as Record<string, unknown>;
+  if (rec.type !== 'LineString' || !Array.isArray(rec.coordinates)) return [];
+  const raw = rec.coordinates as Array<[number, number]>;
+  const step = Math.max(1, Math.floor(raw.length / 100));
+  const out: RouteCoordinate[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (i % step !== 0 && i !== raw.length - 1) continue;
+    const [lon, lat] = raw[i];
+    if (typeof lat === 'number' && typeof lon === 'number') {
+      out.push({ lat, lon, ele: 0, cumKm: i });
+    }
+  }
+  return out;
+}
+
+async function resolveRoutePreviewPoints(
+  rvRow: Record<string, unknown>,
+  fileRow: Record<string, unknown> | null,
+): Promise<RouteCoordinate[]> {
+  if (fileRow) {
+    const cacheKey = `${fileRow.id}:${fileRow.sha256_checksum}`;
+    const cached = gpxPreviewCache.get(cacheKey);
+    if (cached) return cached;
+
+    try {
+      const admin = getSupabaseAdmin();
+      const { data: blob, error } = await admin.storage
+        .from(String(fileRow.storage_bucket))
+        .download(String(fileRow.storage_object_path));
+      if (!error && blob) {
+        const xml = await blob.text();
+        const parsed = parseGpxXml(xml);
+        if (parsed.valid && parsed.previewPoints.length >= 2) {
+          gpxPreviewCache.set(cacheKey, parsed.previewPoints);
+          return parsed.previewPoints;
+        }
+      }
+    } catch {
+      // Fallback gracefully to PostGIS GeoJSON coordinates
+    }
+  }
+  return coordsFromGeoJsonGeometry(rvRow.route_geometry);
+}
+
+async function resolveCsvPayload(subRow: Record<string, unknown>, fileRow: Record<string, unknown> | null): Promise<string> {
+  if (!fileRow) return '';
+  const cacheKey = `${fileRow.id}:${fileRow.sha256_checksum}`;
+  const cached = csvPayloadCache.get(cacheKey);
+  if (cached) return cached;
+
+  try {
+    const admin = getSupabaseAdmin();
+    const { data: blob, error } = await admin.storage
+      .from(String(fileRow.storage_bucket))
+      .download(String(fileRow.storage_object_path));
+    if (!error && blob) {
+      const csv = await blob.text();
+      csvPayloadCache.set(cacheKey, csv);
+      return csv;
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+async function insertAuditLog(params: {
+  organizationId: string | null;
+  ctx: AuthenticatedContext;
   action: string;
   entityType: string;
   entityId: string;
-  deviceId: string;
   reason: string;
-  beforeSummary?: string;
-  afterSummary?: string;
-}) {
-  const store = getStore();
-  store.auditLogs.unshift({
-    id: uid('aud'),
-    tenantId: params.tenantId,
-    actorName: params.actorName,
-    actorRole: params.actorRole,
+  beforeSummary?: Record<string, unknown> | string;
+  afterSummary?: Record<string, unknown> | string;
+}): Promise<void> {
+  const admin = getSupabaseAdmin();
+  const { error } = await admin.from('audit_logs').insert({
+    organization_id: params.organizationId,
+    actor_user_id: params.ctx.userId,
+    actor_name: params.ctx.fullName,
+    actor_role: params.ctx.effectiveRole,
     action: params.action,
-    entityType: params.entityType,
-    entityId: params.entityId,
-    deviceId: params.deviceId,
+    entity_type: params.entityType,
+    entity_id: params.entityId,
+    device_id_label: params.ctx.deviceId,
     reason: params.reason,
-    beforeSummary: params.beforeSummary,
-    afterSummary: params.afterSummary,
-    timestampUtc: new Date().toISOString(),
+    before_summary:
+      typeof params.beforeSummary === 'string'
+        ? { summary: params.beforeSummary }
+        : params.beforeSummary ?? null,
+    after_summary:
+      typeof params.afterSummary === 'string'
+        ? { summary: params.afterSummary }
+        : params.afterSummary ?? null,
+    timestamp_utc: new Date().toISOString(),
   });
+  if (error) {
+    console.warn('[RotaBrevet audit_logs warning]', error.message);
+  }
 }
 
-function assertEventTenantAccess(
+async function canAccessSecretControl(
+  ctx: AuthenticatedContext,
+  organizationId: string,
   eventId: string,
-  tenantId: string,
-  actorRole: UserRole,
-): CyclingEvent {
-  const store = getStore();
-  const event = store.events.find((e) => e.id === eventId);
-  if (!event) {
-    throw new HttpError(404, 'Evento não encontrado.');
+  controlId: string,
+): Promise<boolean> {
+  if (ctx.isSaasAdmin) return true;
+  const membership = ctx.memberships.find((m) => m.organizationId === organizationId);
+  if (!membership || !membership.permissions.includes('control.read_secret')) return false;
+  if (['org_admin', 'event_director', 'results_officer'].includes(membership.roleCode)) {
+    return true;
   }
-  // Multi-tenant isolation (RF-001 / Section 9.2): SaaS Admin & Rider global views are scoped differently;
-  // organization staff can only mutate their own tenant's events.
-  if (actorRole !== 'saas_admin' && actorRole !== 'rider' && event.tenantId !== tenantId) {
-    throw new HttpError(403, 'Acesso negado: evento pertence a outra organização (isolamento multi-tenant).');
-  }
-  return event;
+  const admin = getSupabaseAdmin();
+  const { data } = await admin
+    .from('control_assignments')
+    .select('id')
+    .eq('organization_id', organizationId)
+    .eq('event_id', eventId)
+    .eq('control_id', controlId)
+    .eq('membership_id', membership.membershipId)
+    .eq('is_active', true)
+    .maybeSingle();
+  return Boolean(data);
 }
 
-class HttpError extends Error {
-  status: number;
-  constructor(status: number, message: string) {
-    super(message);
-    this.status = status;
+async function ensureActiveDevice(
+  ctx: AuthenticatedContext,
+  organizationId: string,
+  deviceUuid: string,
+): Promise<string> {
+  const admin = getSupabaseAdmin();
+  const { data: existing } = await admin
+    .from('devices')
+    .select('id, status')
+    .eq('organization_id', organizationId)
+    .eq('device_uuid', deviceUuid)
+    .maybeSingle();
+
+  if (existing) {
+    if (existing.status !== 'active') {
+      throw new HttpError(403, `Dispositivo ${deviceUuid} está ${existing.status} e foi revogado pela organização.`);
+    }
+    await admin
+      .from('devices')
+      .update({ last_sync_utc: new Date().toISOString() })
+      .eq('id', existing.id);
+    return String(existing.id);
   }
+
+  const platform = deviceUuid.toLowerCase().includes('android')
+    ? 'android'
+    : deviceUuid.toLowerCase().includes('ios')
+      ? 'ios'
+      : 'web_pwa';
+
+  const { data: created, error } = await admin
+    .from('devices')
+    .insert({
+      organization_id: organizationId,
+      user_id: ctx.userId,
+      device_uuid: deviceUuid,
+      device_label: `${ctx.fullName} (${deviceUuid})`,
+      platform,
+      status: 'active',
+      last_sync_utc: new Date().toISOString(),
+    })
+    .select('id')
+    .single();
+
+  if (error || !created) {
+    throw new HttpError(500, `Falha ao registrar dispositivo autorizado: ${error?.message || ''}`);
+  }
+  return String(created.id);
+}
+
+async function loadRuleVersions(): Promise<RuleVersion[]> {
+  const admin = getSupabaseAdmin();
+  const [setsRes, versionsRes, paramsRes] = await Promise.all([
+    admin.from('rule_sets').select('*'),
+    admin.from('rule_versions').select('*').order('published_at', { ascending: false }),
+    admin.from('rule_parameters').select('*'),
+  ]);
+
+  if (versionsRes.error) {
+    throw new HttpError(500, `Falha ao carregar versões normativas: ${versionsRes.error.message}`);
+  }
+
+  const setMap = new Map(
+    (setsRes.data || []).map((s) => [String(s.id), s as Record<string, unknown>]),
+  );
+  const paramsByVersion = new Map<string, Array<Record<string, unknown>>>();
+  for (const p of (paramsRes.data || []) as Array<Record<string, unknown>>) {
+    const vid = String(p.rule_version_id);
+    const list = paramsByVersion.get(vid) ?? [];
+    list.push(p);
+    paramsByVersion.set(vid, list);
+  }
+
+  return (versionsRes.data || []).map((rv) =>
+    mapRuleVersionRow(
+      rv as Record<string, unknown>,
+      setMap.get(String(rv.rule_set_id)) ?? null,
+      paramsByVersion.get(String(rv.id)) ?? [],
+    ),
+  );
+}
+
+async function loadQualificationConfig(editionCode: string): Promise<QualificationEditionConfig | undefined> {
+  const admin = getSupabaseAdmin();
+  const { data: edition } = await admin
+    .from('qualification_editions')
+    .select('*')
+    .eq('edition_code', editionCode)
+    .maybeSingle();
+
+  if (!edition) return undefined;
+
+  const { data: rule } = await admin
+    .from('qualification_rules')
+    .select('*')
+    .eq('edition_id', edition.id)
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const distances = Array.isArray(rule?.required_distances_km)
+    ? (rule.required_distances_km as unknown[])
+        .map(Number)
+        .filter((d): d is 200 | 300 | 400 | 600 => d === 200 || d === 300 || d === 400 || d === 600)
+    : undefined;
+
+  return {
+    editionCode: String(edition.edition_code),
+    scope: edition.modality_scope as 'PBP' | 'Super Randonneur' | 'Outro',
+    windowStart: String(edition.window_start_date),
+    windowEnd: String(edition.window_end_date),
+    referenceEventDate: String(edition.reference_event_date),
+    requiredDistancesKm: distances,
+    minAgeYears: rule?.min_age_years != null ? Number(rule.min_age_years) : undefined,
+    allowUpwardSubstitution: rule?.allow_upward_substitution ?? true,
+    requireDistinctEvents: rule?.require_distinct_events ?? true,
+    preRegistrationMinCompleted:
+      rule?.pre_registration_min_completed != null
+        ? Number(rule.pre_registration_min_completed)
+        : undefined,
+    requireExternalHomologation: rule?.require_external_homologation ?? true,
+  };
+}
+
+async function loadMappedEventsAndResultsForQualification(riderId: string) {
+  const admin = getSupabaseAdmin();
+  const [eventsRes, resVersionsRes, regsRes, ridersRes, homConfRes] = await Promise.all([
+    admin.from('events').select('*, event_authorizations(*)').order('date_local', { ascending: false }),
+    admin.from('result_versions').select('*').eq('rider_id', riderId).eq('is_current', true),
+    admin.from('registrations').select('id, event_id, rider_id, bib_number, category').eq('rider_id', riderId),
+    admin.from('riders').select('id, full_name').eq('id', riderId).maybeSingle(),
+    admin.from('homologation_confirmations').select('*').eq('rider_id', riderId),
+  ]);
+
+  const events: CyclingEvent[] = (eventsRes.data || []).map((ev) => {
+    const auths = Array.isArray(ev.event_authorizations)
+      ? ev.event_authorizations[0]
+      : ev.event_authorizations;
+    return {
+      id: String(ev.id),
+      tenantId: String(ev.organization_id),
+      name: String(ev.name),
+      context: ev.context as EventContext,
+      modality: ev.modality as EventModality,
+      nominalDistanceKm: Number(ev.nominal_distance_km),
+      dateLocal: String(ev.date_local),
+      startTimeLocal: String(ev.start_time_local).slice(0, 5),
+      timezone: String(ev.timezone),
+      capacity: Number(ev.capacity),
+      status: ev.status as CyclingEvent['status'],
+      ruleVersionId: String(ev.rule_version_id),
+      sanctionStatus: (auths?.sanction_status || (ev.context === 'brm' ? 'pending_entity' : 'amateur_local')) as CyclingEvent['sanctionStatus'],
+      sanctionEntity: String(auths?.issuing_entity || ''),
+      sanctionReference: String(auths?.external_reference_code || ''),
+      activeRouteVersionId: ev.active_route_version_id ? String(ev.active_route_version_id) : null,
+      categories: Array.isArray(ev.categories) ? ev.categories.map(String) : ['BRM Único'],
+      amateurFeeCents: Number(ev.amateur_fee_cents || 0),
+      createdAtUtc: String(ev.created_at),
+    };
+  });
+
+  const regById = new Map((regsRes.data || []).map((r) => [String(r.id), r]));
+  const confByEvent = new Map((homConfRes.data || []).map((c) => [String(c.event_id), c]));
+
+  const results: ResultCalculation[] = (resVersionsRes.data || []).map((rv) => {
+    const reg = regById.get(String(rv.registration_id));
+    const conf = confByEvent.get(String(rv.event_id));
+    const ev = events.find((e) => e.id === String(rv.event_id));
+    const homStatus: HomologationStatus = conf
+      ? (conf.confirmation_status as HomologationStatus)
+      : ev?.context === 'amateur'
+        ? 'not_applicable'
+        : 'not_submitted';
+
+    return {
+      id: String(rv.id),
+      eventId: String(rv.event_id),
+      tenantId: String(rv.organization_id),
+      riderId: String(rv.rider_id),
+      bibNumber: String(reg?.bib_number || '—'),
+      riderName: String(ridersRes.data?.full_name || 'Ciclista'),
+      category: String(reg?.category || 'BRM Único'),
+      startTimeUtc: rv.start_time_utc ? String(rv.start_time_utc) : null,
+      finishTimeUtc: rv.finish_time_utc ? String(rv.finish_time_utc) : null,
+      elapsedMinutes: rv.elapsed_minutes != null ? Number(rv.elapsed_minutes) : null,
+      maxAllowedMinutes: Number(rv.max_allowed_minutes),
+      controlsPassedCount: Number(rv.controls_passed_count),
+      totalRequiredControlsCount: Number(rv.total_required_controls),
+      missingControlNames: Array.isArray(rv.missing_control_names)
+        ? rv.missing_control_names.map(String)
+        : [],
+      anomalies: Array.isArray(rv.anomalies) ? rv.anomalies.map(String) : [],
+      internalStatus: mapStageOutcomeToInternalStatus(
+        String(rv.result_stage),
+        String(rv.operational_outcome),
+      ),
+      homologationStatus: homStatus,
+      officialHomologationNumber: conf ? String(conf.official_homologation_number) : null,
+      homologationSourceEntity: conf ? String(conf.issuing_entity) : null,
+      homologationConfirmedAt: conf ? String(conf.confirmed_at_utc) : null,
+      lastCalculatedUtc: String(rv.calculated_at_utc),
+    };
+  });
+
+  return { events, results };
 }
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
-  // Bootstrap state scoped by active tenant and role (RF-001, RF-014)
-  app.get('/api/bootstrap', (req, res) => {
-    const store = getStore();
-    const { tenantId, actorRole } = getActorContext(req);
-    const activeRiderId = String(req.query.riderId || 'rider-marina');
-
-    const visibleEvents =
-      actorRole === 'saas_admin' || actorRole === 'rider'
-        ? store.events
-        : store.events.filter((e) => e.tenantId === tenantId);
-
-    const visibleEventIds = new Set(visibleEvents.map((e) => e.id));
-
-    // RF-014: Secret controls are stripped for Rider role
-    const visibleControls = store.controls
-      .filter((c) => visibleEventIds.has(c.eventId))
-      .filter((c) => (actorRole === 'rider' ? !c.isSecret : true));
-
-    const visibleRegistrations = store.registrations.filter((r) => visibleEventIds.has(r.eventId));
-    const visibleRoutes = store.routeVersions.filter((rv) => visibleEventIds.has(rv.eventId));
-    const visibleCheckins = store.checkins.filter((c) => visibleEventIds.has(c.eventId));
-    const visibleStarts = store.starts.filter((s) => visibleEventIds.has(s.eventId));
-    const visiblePassages = store.passages.filter((p) => visibleEventIds.has(p.eventId));
-    const visibleIncidents = store.incidents.filter((i) => visibleEventIds.has(i.eventId));
-    const visibleAbandonments = store.abandonments.filter((a) => visibleEventIds.has(a.eventId));
-    const visibleResults = store.results.filter((r) => visibleEventIds.has(r.eventId));
-    const visibleRevisions = store.resultRevisions.filter((rv) => visibleEventIds.has(rv.eventId));
-    const visibleHomologations = store.homologations.filter((h) => visibleEventIds.has(h.eventId));
-    const visibleLedger = store.ledger.filter((l) => visibleEventIds.has(l.eventId));
-
-    const visibleAudits =
-      actorRole === 'saas_admin' || actorRole === 'auditor'
-        ? store.auditLogs
-        : store.auditLogs.filter((a) => a.tenantId === tenantId);
-
-    // Rider global qualification across all BRMs (RF-021 / RF-022)
-    const riderProfile = store.riders.find((r) => r.id === activeRiderId) ?? store.riders[0];
-    const pbp2027 = evaluateRiderQualification({
-      rider: riderProfile,
-      edition: 'PBP-2027',
-      events: store.events,
-      results: store.results,
-    });
-    const sr2026 = evaluateRiderQualification({
-      rider: riderProfile,
-      edition: 'SR-2026',
-      events: store.events,
-      results: store.results,
-    });
-
-    // Sanitize riders: emergency contact restricted to authorized staff (Section 12 LGPD)
-    const canSeeEmergency = ['organizer', 'fiscal', 'start_finish', 'results_officer'].includes(
-      actorRole,
-    );
-    const sanitizedRiders = store.riders.map((r) =>
-      canSeeEmergency || r.id === activeRiderId
-        ? r
-        : {
-            ...r,
-            emergencyContactName: 'Restrito (LGPD)',
-            emergencyContactPhone: 'Restrito (LGPD)',
-          },
-    );
-
-    res.json({
-      tenants: store.tenants,
-      ruleVersions: store.ruleVersions,
-      riders: sanitizedRiders,
-      events: visibleEvents,
-      routeVersions: visibleRoutes,
-      controls: visibleControls,
-      registrations: visibleRegistrations,
-      checkins: visibleCheckins,
-      starts: visibleStarts,
-      passages: visiblePassages,
-      incidents: visibleIncidents,
-      abandonments: visibleAbandonments,
-      results: visibleResults,
-      resultRevisions: visibleRevisions,
-      homologations: visibleHomologations,
-      ledger: visibleLedger,
-      auditLogs: visibleAudits.slice(0, 80),
-      qualifications: {
-        pbp2027,
-        sr2026,
-      },
-    });
+  // Public non-secret runtime config for Supabase Auth client initialization
+  app.get('/api/config', (_req, res) => {
+    res.json(getSupabasePublicConfig());
   });
 
-  // POST /api/events (RF-004, RF-005, RN-001)
-  app.post('/api/events', (req, res) => {
+  // Verified authenticated session & RBAC memberships (never derived from client headers)
+  app.get('/api/auth/me', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
+      const ctx = await resolveAuthenticatedContext(req);
+      res.json({
+        user: {
+          id: ctx.userId,
+          email: ctx.email,
+          fullName: ctx.fullName,
+        },
+        isSaasAdmin: ctx.isSaasAdmin,
+        linkedRiderId: ctx.linkedRiderId,
+        memberships: ctx.memberships,
+        activeOrganizationId: ctx.activeOrganizationId,
+        effectiveRole: ctx.effectiveRole,
+        permissions: Array.from(ctx.permissions),
+      });
+    } catch (err) {
+      sendError(res, err, 'Falha ao validar sessão autenticada.');
+    }
+  });
+
+  // Claim an existing rider profile (via email/token RPC) OR self-register rider profile
+  app.post('/api/riders/claim', async (req, res) => {
+    try {
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const {
+        riderId,
+        claimToken,
+        fullName,
+        birthDate,
+        cityState,
+        clubAffiliation,
+        emergencyContactName,
+        emergencyContactPhone,
+        marketingOptIn,
+      } = req.body as {
+        riderId?: string;
+        claimToken?: string;
+        fullName?: string;
+        birthDate?: string;
+        cityState?: string;
+        clubAffiliation?: string;
+        emergencyContactName?: string;
+        emergencyContactPhone?: string;
+        marketingOptIn?: boolean;
+      };
+
+      if (ctx.linkedRiderId) {
+        res.json({ riderId: ctx.linkedRiderId, alreadyLinked: true });
+        return;
+      }
+
+      if (riderId) {
+        if (claimToken && claimToken.trim().length >= 8) {
+          const tokenHash = sha256Hex(claimToken.trim());
+          const { data: tokenRow } = await admin
+            .from('rider_claim_tokens')
+            .select('id')
+            .eq('rider_id', riderId)
+            .eq('token_hash', tokenHash)
+            .is('claimed_at', null)
+            .gt('expires_at', new Date().toISOString())
+            .maybeSingle();
+          if (!tokenRow) {
+            throw new HttpError(403, 'Token de reivindicação inválido ou expirado.');
+          }
+          await admin
+            .from('rider_claim_tokens')
+            .update({
+              claimed_by_user_id: ctx.userId,
+              claimed_at: new Date().toISOString(),
+            })
+            .eq('id', tokenRow.id);
+        } else {
+          const { data: targetRider } = await admin
+            .from('riders')
+            .select('id, email')
+            .eq('id', riderId)
+            .maybeSingle();
+          if (!targetRider || targetRider.email.toLowerCase() !== ctx.email.toLowerCase()) {
+            throw new HttpError(
+              403,
+              'Vinculação negada: o e-mail autenticado não coincide com o cadastro do ciclista e nenhum token válido foi fornecido.',
+            );
+          }
+        }
+
+        const { error: linkErr } = await admin.from('rider_auth_links').insert({
+          rider_id: riderId,
+          user_id: ctx.userId,
+          verified_at: new Date().toISOString(),
+        });
+        if (linkErr) {
+          throw new HttpError(409, `Não foi possível vincular perfil: ${linkErr.message}`);
+        }
+        res.status(201).json({ riderId });
+        return;
+      }
+
+      // Check if an unlinked rider already exists for this verified email
+      const { data: existingByEmail } = await admin
+        .from('riders')
+        .select('id')
+        .ilike('email', ctx.email)
+        .maybeSingle();
+
+      if (existingByEmail) {
+        const { error: linkErr } = await admin.from('rider_auth_links').insert({
+          rider_id: existingByEmail.id,
+          user_id: ctx.userId,
+          verified_at: new Date().toISOString(),
+        });
+        if (linkErr) {
+          throw new HttpError(409, `Perfil com este e-mail já está vinculado a outra conta.`);
+        }
+        res.status(201).json({ riderId: existingByEmail.id });
+        return;
+      }
+
+      if (!fullName || !birthDate || !cityState) {
+        throw new HttpError(400, 'Informe nome completo, data de nascimento e cidade/UF.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const retentionDate = new Date(Date.now() + 5 * 365 * 24 * 3600_000)
+        .toISOString()
+        .slice(0, 10);
+
+      const { data: newRider, error: insErr } = await admin
+        .from('riders')
+        .insert({
+          full_name: fullName.trim(),
+          email: ctx.email.toLowerCase(),
+          birth_date: birthDate,
+          city_state: cityState.trim(),
+          home_club_name: clubAffiliation?.trim() || null,
+          participation_consent_at: nowIso,
+          marketing_opt_in: Boolean(marketingOptIn),
+          marketing_opt_in_at: marketingOptIn ? nowIso : null,
+          retention_policy_until: retentionDate,
+        })
+        .select('id')
+        .single();
+
+      if (insErr || !newRider) {
+        throw new HttpError(400, `Erro ao criar perfil de ciclista: ${insErr?.message || ''}`);
+      }
+
+      if (emergencyContactName && emergencyContactPhone) {
+        await admin.from('rider_emergency_contacts').insert({
+          rider_id: newRider.id,
+          contact_name: emergencyContactName.trim(),
+          contact_phone: emergencyContactPhone.trim(),
+          retention_until: retentionDate,
+        });
+      }
+
+      await admin.from('rider_auth_links').insert({
+        rider_id: newRider.id,
+        user_id: ctx.userId,
+        verified_at: nowIso,
+      });
+
+      res.status(201).json({ riderId: newRider.id });
+    } catch (err) {
+      sendError(res, err, 'Erro ao vincular ou criar perfil de ciclista.');
+    }
+  });
+
+  // Bootstrap state strictly scoped to verified JWT identity, membership, and permissions
+  app.get('/api/bootstrap', async (req, res) => {
+    try {
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const requestedRiderId =
+        typeof req.query.riderId === 'string' && req.query.riderId.trim()
+          ? req.query.riderId.trim()
+          : null;
+
+      // 1. Organizations (active member orgs + orgs with public events, or all if saas_admin)
+      const [orgsRes, ruleVersions, eventsRawRes] = await Promise.all([
+        admin.from('organizations').select('*').eq('is_active', true).order('name'),
+        loadRuleVersions(),
+        admin.from('events').select('*, event_authorizations(*)').order('date_local', { ascending: false }),
+      ]);
+
+      if (orgsRes.error) throw new HttpError(500, orgsRes.error.message);
+      if (eventsRawRes.error) throw new HttpError(500, eventsRawRes.error.message);
+
+      const allEventsRaw = eventsRawRes.data || [];
+      const memberOrgIds = new Set(ctx.memberships.map((m) => m.organizationId));
+
+      const visibleEventsRaw = allEventsRaw.filter((ev) => {
+        if (ctx.isSaasAdmin) return true;
+        if (ctx.activeOrganizationId && ev.organization_id === ctx.activeOrganizationId) {
+          return true;
+        }
+        if (ctx.effectiveRole === 'rider') {
+          return ev.status === 'published' || ev.status === 'in_operation' || ev.status === 'closed';
+        }
+        return false;
+      });
+
+      const visibleEventIds = visibleEventsRaw.map((e) => String(e.id));
+
+      const visibleTenants: Tenant[] = (orgsRes.data || [])
+        .filter((org) => {
+          if (ctx.isSaasAdmin) return true;
+          if (memberOrgIds.has(String(org.id))) return true;
+          return allEventsRaw.some(
+            (ev) =>
+              ev.organization_id === org.id &&
+              ['published', 'in_operation', 'closed'].includes(String(ev.status)),
+          );
+        })
+        .map((org) => ({
+          id: String(org.id),
+          name: String(org.name),
+          cityState: String(org.city_state),
+          acpCode: org.acp_code ? String(org.acp_code) : null,
+          authorizationStatus: String(org.authorization_status) as Tenant['authorizationStatus'],
+          sanctionEntity: String(org.sanction_entity || ''),
+          sanctionReference: String(org.sanction_reference || ''),
+          allowBrm: Boolean(org.allow_brm),
+          allowAmateur: Boolean(org.allow_amateur),
+          contactEmail: String(org.contact_email || ''),
+        }));
+
+      const events: CyclingEvent[] = visibleEventsRaw.map((ev) => {
+        const auths = Array.isArray(ev.event_authorizations)
+          ? ev.event_authorizations[0]
+          : ev.event_authorizations;
+        const rawSanction = auths?.sanction_status || (ev.context === 'brm' ? 'pending' : 'amateur_local');
+        const sanctionStatus =
+          rawSanction === 'verified_official'
+            ? 'verified_official'
+            : rawSanction === 'amateur_local'
+              ? 'amateur_local'
+              : 'pending_entity';
+        return {
+          id: String(ev.id),
+          tenantId: String(ev.organization_id),
+          name: String(ev.name),
+          context: ev.context as EventContext,
+          modality: ev.modality as EventModality,
+          nominalDistanceKm: Number(ev.nominal_distance_km),
+          dateLocal: String(ev.date_local),
+          startTimeLocal: String(ev.start_time_local).slice(0, 5),
+          timezone: String(ev.timezone),
+          capacity: Number(ev.capacity),
+          status: ev.status as CyclingEvent['status'],
+          ruleVersionId: String(ev.rule_version_id),
+          sanctionStatus,
+          sanctionEntity: String(auths?.issuing_entity || ''),
+          sanctionReference: String(auths?.external_reference_code || ''),
+          activeRouteVersionId: ev.active_route_version_id ? String(ev.active_route_version_id) : null,
+          categories: Array.isArray(ev.categories) ? ev.categories.map(String) : ['BRM Único'],
+          amateurFeeCents: Number(ev.amateur_fee_cents || 0),
+          createdAtUtc: String(ev.created_at),
+        };
+      });
+
+      // Fetch event-scoped collections only for visibleEventIds
+      const [
+        routesRes,
+        controlsRes,
+        regsRes,
+        checkinsRes,
+        startsRes,
+        passagesRes,
+        incidentsRes,
+        abandonmentsRes,
+        resultVersionsRes,
+        resultReviewsRes,
+        homSubsRes,
+        homConfsRes,
+        finTxRes,
+        paymentsRes,
+        controlAssignmentsRes,
+      ] = visibleEventIds.length > 0
+        ? await Promise.all([
+            admin
+              .from('route_versions')
+              .select('*, files:gpx_file_id(*)')
+              .in('event_id', visibleEventIds)
+              .order('version_number', { ascending: false }),
+            admin
+              .from('controls')
+              .select('*, control_windows(*)')
+              .in('event_id', visibleEventIds)
+              .order('order_index', { ascending: true }),
+            admin.from('registrations').select('*').in('event_id', visibleEventIds),
+            admin.from('checkins').select('*').in('event_id', visibleEventIds),
+            admin.from('start_records').select('*').in('event_id', visibleEventIds),
+            admin
+              .from('passage_records')
+              .select('*')
+              .in('event_id', visibleEventIds)
+              .order('server_received_utc', { ascending: false }),
+            admin
+              .from('incidents')
+              .select('*')
+              .in('event_id', visibleEventIds)
+              .order('recorded_at_utc', { ascending: false }),
+            admin
+              .from('abandonments')
+              .select('*')
+              .in('event_id', visibleEventIds)
+              .order('recorded_at_utc', { ascending: false }),
+            admin
+              .from('result_versions')
+              .select('*')
+              .in('event_id', visibleEventIds)
+              .eq('is_current', true),
+            admin
+              .from('result_reviews')
+              .select('*')
+              .in('event_id', visibleEventIds)
+              .order('reviewed_at_utc', { ascending: false }),
+            admin
+              .from('homologation_submissions')
+              .select('*, files:export_file_id(*)')
+              .in('event_id', visibleEventIds)
+              .order('exported_at_utc', { ascending: false }),
+            admin.from('homologation_confirmations').select('*').in('event_id', visibleEventIds),
+            admin
+              .from('financial_transactions')
+              .select('*')
+              .in('event_id', visibleEventIds)
+              .order('created_at_utc', { ascending: false }),
+            admin.from('payments').select('*').in('event_id', visibleEventIds),
+            ctx.activeMembership
+              ? admin
+                  .from('control_assignments')
+                  .select('control_id')
+                  .eq('membership_id', ctx.activeMembership.membershipId)
+                  .eq('is_active', true)
+              : Promise.resolve({ data: [], error: null }),
+          ])
+        : Array.from({ length: 15 }, () => ({ data: [], error: null }));
+
+      const assignedControlIds = new Set(
+        (controlAssignmentsRes.data || []).map((ca: Record<string, unknown>) => String(ca.control_id)),
+      );
+      const isControlGovernance =
+        ctx.isSaasAdmin ||
+        Boolean(
+          ctx.activeMembership &&
+            ['org_admin', 'event_director', 'results_officer'].includes(
+              ctx.activeMembership.roleCode,
+            ),
+        );
+
+      // RF-014: Secret control filtering based on verified role & control_assignments
+      const visibleControlsRaw = (controlsRes.data || []).filter((c: Record<string, unknown>) => {
+        if (!c.is_secret) return true;
+        if (ctx.effectiveRole === 'rider') return false;
+        if (!ctx.permissions.has('control.read_secret') && !ctx.isSaasAdmin) return false;
+        if (isControlGovernance) return true;
+        return assignedControlIds.has(String(c.id));
+      });
+      const visibleControlIdSet = new Set(visibleControlsRaw.map((c: Record<string, unknown>) => String(c.id)));
+
+      const controls: ControlPoint[] = visibleControlsRaw.map((c: Record<string, unknown>) => {
+        const win = Array.isArray(c.control_windows)
+          ? (c.control_windows[0] as Record<string, unknown> | undefined)
+          : (c.control_windows as Record<string, unknown> | null);
+        return {
+          id: String(c.id),
+          eventId: String(c.event_id),
+          orderIndex: Number(c.order_index),
+          name: String(c.name),
+          locationLabel: String(c.location_label),
+          cumulativeKm: Number(c.cumulative_km),
+          type: String(c.control_type) as ControlType,
+          isSecret: Boolean(c.is_secret),
+          evidenceRequired: String(c.evidence_required) as EvidenceRequirement,
+          instructions: String(c.instructions || ''),
+          openTimeUtc: win ? String(win.open_time_utc) : new Date().toISOString(),
+          closeTimeUtc: win ? String(win.close_time_utc) : new Date().toISOString(),
+          formulaVersion: win ? String(win.formula_version) : 'ACP-BRM-2027-v1',
+        };
+      });
+
+      const routeVersions: RouteVersion[] = await Promise.all(
+        (routesRes.data || []).map(async (rv: Record<string, unknown>) => {
+          const fileRow = Array.isArray(rv.files)
+            ? (rv.files[0] as Record<string, unknown> | undefined) ?? null
+            : (rv.files as Record<string, unknown> | null);
+          const previewPoints = await resolveRoutePreviewPoints(rv, fileRow);
+          return {
+            id: String(rv.id),
+            eventId: String(rv.event_id),
+            versionNumber: Number(rv.version_number),
+            fileName: String(fileRow?.original_file_name || `percurso_v${rv.version_number}.gpx`),
+            originalGpxXml: '',
+            technicalDistanceKm: Number(rv.technical_distance_km),
+            elevationGainM: Number(rv.elevation_gain_m),
+            pointCount: Number(rv.point_count),
+            duplicatePointsDetected: Number(rv.duplicate_points_detected),
+            distanceDiscrepancyFlag: Boolean(rv.distance_discrepancy_flag),
+            justification: String(rv.justification),
+            frozen: Boolean(rv.is_frozen),
+            createdAt: String(rv.created_at),
+            createdBy: String(rv.created_by_user_id || 'Organização'),
+            previewPoints,
+          };
+        }),
+      );
+
+      // Registrations scoped appropriately
+      const canReadAllOrgRegs =
+        ctx.isSaasAdmin || ctx.permissions.has('registration.read');
+      const allVisibleRegs = (regsRes.data || []).filter((r: Record<string, unknown>) => {
+        if (canReadAllOrgRegs) return true;
+        return ctx.linkedRiderId && String(r.rider_id) === ctx.linkedRiderId;
+      });
+
+      const registrations: Registration[] = allVisibleRegs.map((r: Record<string, unknown>) => ({
+        id: String(r.id),
+        eventId: String(r.event_id),
+        tenantId: String(r.organization_id),
+        riderId: String(r.rider_id),
+        bibNumber: String(r.bib_number),
+        category: String(r.category),
+        status: String(r.status) as Registration['status'],
+        termsAcceptedAt: String(r.terms_accepted_at),
+        paymentStatus: String(r.payment_status) as Registration['paymentStatus'],
+        amountCents: Number(r.fee_cents || 0),
+        createdAt: String(r.created_at),
+      }));
+
+      // Riders: staff with registration.read sees org riders + riders registered in visible events; rider sees own profile
+      const regRiderIds = new Set(registrations.map((r) => r.riderId));
+      if (ctx.linkedRiderId) regRiderIds.add(ctx.linkedRiderId);
+      if (requestedRiderId && (ctx.isSaasAdmin || canReadAllOrgRegs)) {
+        regRiderIds.add(requestedRiderId);
+      }
+
+      let ridersRaw: Array<Record<string, unknown>> = [];
+      if (canReadAllOrgRegs && ctx.activeOrganizationId) {
+        const [orgRidersLink, regRidersQuery] = await Promise.all([
+          admin
+            .from('organization_riders')
+            .select('rider_id')
+            .eq('organization_id', ctx.activeOrganizationId),
+          regRiderIds.size > 0
+            ? admin.from('riders').select('*, rider_emergency_contacts(*)').in('id', Array.from(regRiderIds))
+            : Promise.resolve({ data: [], error: null }),
+        ]);
+        const extraIds = (orgRidersLink.data || [])
+          .map((x) => String(x.rider_id))
+          .filter((id) => !regRiderIds.has(id));
+        const extraRes =
+          extraIds.length > 0
+            ? await admin.from('riders').select('*, rider_emergency_contacts(*)').in('id', extraIds)
+            : { data: [] };
+        ridersRaw = [...(regRidersQuery.data || []), ...(extraRes.data || [])] as Array<
+          Record<string, unknown>
+        >;
+      } else if (ctx.isSaasAdmin) {
+        const { data: someRiders } = await admin
+          .from('riders')
+          .select('*, rider_emergency_contacts(*)')
+          .limit(50);
+        ridersRaw = (someRiders || []) as Array<Record<string, unknown>>;
+      } else if (ctx.linkedRiderId) {
+        const { data: selfRider } = await admin
+          .from('riders')
+          .select('*, rider_emergency_contacts(*)')
+          .eq('id', ctx.linkedRiderId)
+          .maybeSingle();
+        if (selfRider) ridersRaw = [selfRider as Record<string, unknown>];
+      }
+
+      const canSeeEmergency = ctx.permissions.has('rider.read_emergency');
+      const riders: RiderProfile[] = ridersRaw.map((r) => {
+        const ecList = Array.isArray(r.rider_emergency_contacts)
+          ? (r.rider_emergency_contacts as Array<Record<string, unknown>>)
+          : r.rider_emergency_contacts
+            ? [r.rider_emergency_contacts as Record<string, unknown>]
+            : [];
+        const ec = ecList[0];
+        const allowEc = canSeeEmergency || (ctx.linkedRiderId && String(r.id) === ctx.linkedRiderId);
+        return {
+          id: String(r.id),
+          fullName: String(r.full_name),
+          email: String(r.email),
+          birthDate: String(r.birth_date),
+          cityState: String(r.city_state),
+          clubAffiliation: String(r.home_club_name || 'Independente'),
+          emergencyContactName: allowEc ? String(ec?.contact_name || 'Não informado') : 'Restrito (LGPD)',
+          emergencyContactPhone: allowEc ? String(ec?.contact_phone || 'Não informado') : 'Restrito (LGPD)',
+          participationConsentAt: String(r.participation_consent_at),
+          marketingOptIn: Boolean(r.marketing_opt_in),
+          retentionPolicyUntil: String(r.retention_policy_until),
+        };
+      });
+
+      const riderMap = new Map(riders.map((r) => [r.id, r]));
+      const regById = new Map(registrations.map((r) => [r.id, r]));
+
+      const checkins: CheckinRecord[] = (checkinsRes.data || [])
+        .filter((c: Record<string, unknown>) => canReadAllOrgRegs || String(c.rider_id) === ctx.linkedRiderId)
+        .map((c: Record<string, unknown>) => ({
+          id: String(c.id),
+          eventId: String(c.event_id),
+          registrationId: String(c.registration_id),
+          riderId: String(c.rider_id),
+          helmetChecked: Boolean(c.helmet_checked),
+          frontLightChecked: Boolean(c.front_light_checked),
+          rearLightChecked: Boolean(c.rear_light_checked),
+          reflectiveVestChecked: Boolean(c.reflective_vest_checked),
+          identityVerified: Boolean(c.identity_verified),
+          operatorName: String(c.operator_name),
+          recordedAtUtc: String(c.recorded_at_utc),
+        }));
+
+      const starts: StartWaveRecord[] = (startsRes.data || [])
+        .filter((s: Record<string, unknown>) => canReadAllOrgRegs || String(s.rider_id) === ctx.linkedRiderId)
+        .map((s: Record<string, unknown>) => ({
+          id: String(s.id),
+          eventId: String(s.event_id),
+          registrationId: String(s.registration_id),
+          riderId: String(s.rider_id),
+          waveName: String(s.wave_name),
+          officialStartUtc: String(s.official_start_utc),
+          operatorName: String(s.operator_name),
+        }));
+
+      const passages: PassageRecord[] = (passagesRes.data || [])
+        .filter((p: Record<string, unknown>) => visibleControlIdSet.has(String(p.control_id)))
+        .filter((p: Record<string, unknown>) => canReadAllOrgRegs || String(p.rider_id) === ctx.linkedRiderId)
+        .map((p: Record<string, unknown>) => ({
+          id: String(p.id),
+          idempotencyKey: String(p.idempotency_key),
+          eventId: String(p.event_id),
+          tenantId: String(p.organization_id),
+          controlId: String(p.control_id),
+          riderId: String(p.rider_id),
+          bibNumber: String(p.bib_number),
+          deviceTimestampUtc: String(p.device_timestamp_utc),
+          serverReceivedUtc: String(p.server_received_utc),
+          eventTimezone: String(p.event_timezone),
+          origin: String(p.origin) as PassageRecord['origin'],
+          fiscalName: String(p.recorded_by_name),
+          deviceId: String(p.device_id_label),
+          evidenceType: String(p.evidence_type) as EvidenceRequirement,
+          evidenceNote: String(p.evidence_note || ''),
+          anomalyFlags: Array.isArray(p.anomaly_flags) ? p.anomaly_flags.map(String) : [],
+        }));
+
+      const incidents: IncidentRecord[] = (incidentsRes.data || [])
+        .filter(() => ctx.permissions.has('event.read') || ctx.isSaasAdmin)
+        .map((i: Record<string, unknown>) => ({
+          id: String(i.id),
+          eventId: String(i.event_id),
+          tenantId: String(i.organization_id),
+          riderId: String(i.rider_id),
+          controlId: i.control_id ? String(i.control_id) : undefined,
+          severity: String(i.severity) as IncidentRecord['severity'],
+          description: String(i.description),
+          evidenceNote: String(i.evidence_note || ''),
+          recordedBy: String(i.recorded_by_name),
+          recordedAtUtc: String(i.recorded_at_utc),
+        }));
+
+      const abandonments: AbandonmentRecord[] = (abandonmentsRes.data || [])
+        .filter((a: Record<string, unknown>) => canReadAllOrgRegs || String(a.rider_id) === ctx.linkedRiderId)
+        .map((a: Record<string, unknown>) => ({
+          id: String(a.id),
+          eventId: String(a.event_id),
+          tenantId: String(a.organization_id),
+          riderId: String(a.rider_id),
+          locationLabel: String(a.location_label),
+          reason: String(a.reason),
+          recordedBy: String(a.recorded_by_name),
+          recordedAtUtc: String(a.recorded_at_utc),
+        }));
+
+      const confMap = new Map<string, Record<string, unknown>>();
+      for (const c of (homConfsRes.data || []) as Array<Record<string, unknown>>) {
+        confMap.set(`${c.event_id}:${c.rider_id}`, c);
+      }
+
+      const subByEvent = new Set(
+        (homSubsRes.data || []).map((s: Record<string, unknown>) => String(s.event_id)),
+      );
+
+      const canReadResults = ctx.isSaasAdmin || ctx.permissions.has('result.read');
+      const results: ResultCalculation[] = (resultVersionsRes.data || [])
+        .filter((rv: Record<string, unknown>) => canReadResults || String(rv.rider_id) === ctx.linkedRiderId)
+        .map((rv: Record<string, unknown>) => {
+          const reg = regById.get(String(rv.registration_id));
+          const rider = riderMap.get(String(rv.rider_id));
+          const ev = events.find((e) => e.id === String(rv.event_id));
+          const conf = confMap.get(`${rv.event_id}:${rv.rider_id}`);
+          const internalStatus = mapStageOutcomeToInternalStatus(
+            String(rv.result_stage),
+            String(rv.operational_outcome),
+          );
+
+          let homologationStatus: HomologationStatus = 'not_submitted';
+          if (ev?.context === 'amateur') {
+            homologationStatus = 'not_applicable';
+          } else if (conf) {
+            homologationStatus = String(conf.confirmation_status) as HomologationStatus;
+          } else if (
+            subByEvent.has(String(rv.event_id)) &&
+            (internalStatus === 'approved_by_organizer' || internalStatus === 'rectified')
+          ) {
+            homologationStatus = 'submitted';
+          }
+
+          return {
+            id: String(rv.id),
+            eventId: String(rv.event_id),
+            tenantId: String(rv.organization_id),
+            riderId: String(rv.rider_id),
+            bibNumber: reg?.bibNumber || '—',
+            riderName: rider?.fullName || 'Ciclista',
+            category: reg?.category || 'BRM Único',
+            startTimeUtc: rv.start_time_utc ? String(rv.start_time_utc) : null,
+            finishTimeUtc: rv.finish_time_utc ? String(rv.finish_time_utc) : null,
+            elapsedMinutes: rv.elapsed_minutes != null ? Number(rv.elapsed_minutes) : null,
+            maxAllowedMinutes: Number(rv.max_allowed_minutes),
+            controlsPassedCount: Number(rv.controls_passed_count),
+            totalRequiredControlsCount: Number(rv.total_required_controls),
+            missingControlNames: Array.isArray(rv.missing_control_names)
+              ? rv.missing_control_names.map(String)
+              : [],
+            anomalies: Array.isArray(rv.anomalies) ? rv.anomalies.map(String) : [],
+            internalStatus,
+            homologationStatus,
+            officialHomologationNumber: conf ? String(conf.official_homologation_number) : null,
+            homologationSourceEntity: conf ? String(conf.issuing_entity) : null,
+            homologationConfirmedAt: conf ? String(conf.confirmed_at_utc) : null,
+            lastCalculatedUtc: String(rv.calculated_at_utc),
+          };
+        });
+
+      const resultRevisions: ResultRevision[] = (resultReviewsRes.data || [])
+        .filter(() => ctx.isSaasAdmin || ctx.permissions.has('result.read') || ctx.permissions.has('audit.read'))
+        .map((rev: Record<string, unknown>) => ({
+          id: String(rev.id),
+          eventId: String(rev.event_id),
+          riderId: String(rev.rider_id),
+          previousStatus: mapStageOutcomeToInternalStatus(
+            String(rev.previous_stage),
+            String(rev.previous_outcome),
+          ),
+          newStatus: mapStageOutcomeToInternalStatus(
+            String(rev.new_stage),
+            String(rev.new_outcome),
+          ),
+          justification: String(rev.justification),
+          revisedBy: String(rev.reviewed_by_name),
+          revisedAtUtc: String(rev.reviewed_at_utc),
+        }));
+
+      const homologations: HomologationSubmission[] =
+        ctx.isSaasAdmin || ctx.permissions.has('homologation.export') || ctx.permissions.has('result.read')
+          ? await Promise.all(
+              (homSubsRes.data || []).map(async (sub: Record<string, unknown>) => {
+                const fileRow = Array.isArray(sub.files)
+                  ? (sub.files[0] as Record<string, unknown> | undefined) ?? null
+                  : (sub.files as Record<string, unknown> | null);
+                const csvPayload = await resolveCsvPayload(sub, fileRow);
+                return {
+                  id: String(sub.id),
+                  eventId: String(sub.event_id),
+                  tenantId: String(sub.organization_id),
+                  ruleVersionId: String(sub.rule_version_id),
+                  layoutVersion: String(sub.layout_version),
+                  exportedBy: String(sub.exported_by_name),
+                  exportedAtUtc: String(sub.exported_at_utc),
+                  riderCount: Number(sub.rider_count),
+                  status: String(sub.submission_status) as HomologationSubmission['status'],
+                  externalReferenceCode: sub.external_reference_code
+                    ? String(sub.external_reference_code)
+                    : null,
+                  notes: String(sub.notes || ''),
+                  csvPayload,
+                };
+              }),
+            )
+          : [];
+
+      const paymentRefMap = new Map(
+        (paymentsRes.data || []).map((p: Record<string, unknown>) => [
+          String(p.id),
+          { ref: String(p.provider_reference), status: String(p.status) },
+        ]),
+      );
+
+      const canReadFinance = ctx.isSaasAdmin || ctx.permissions.has('finance.read');
+      const ledger: FinancialLedgerEntry[] = (finTxRes.data || [])
+        .filter((tx: Record<string, unknown>) => {
+          if (canReadFinance) return true;
+          const reg = tx.registration_id ? regById.get(String(tx.registration_id)) : undefined;
+          return Boolean(ctx.linkedRiderId && reg?.riderId === ctx.linkedRiderId);
+        })
+        .map((tx: Record<string, unknown>) => {
+          const pay = tx.payment_id ? paymentRefMap.get(String(tx.payment_id)) : undefined;
+          return {
+            id: String(tx.id),
+            eventId: String(tx.event_id),
+            tenantId: String(tx.organization_id),
+            registrationId: String(tx.registration_id || ''),
+            type: String(tx.transaction_type).includes('refund') ? 'refund' : 'payment',
+            amountCents: Math.abs(Number(tx.amount_cents)),
+            providerRef: pay?.ref || String(tx.description),
+            idempotencyKey: String(tx.idempotency_key),
+            status: pay?.status === 'pending' ? 'pending' : 'reconciled',
+            createdAtUtc: String(tx.created_at_utc),
+          };
+        });
+
+      let auditLogs: AuditLog[] = [];
+      if (ctx.isSaasAdmin || ctx.permissions.has('audit.read')) {
+        const auditQuery = admin
+          .from('audit_logs')
+          .select('*')
+          .order('timestamp_utc', { ascending: false })
+          .limit(80);
+        const { data: logsData } =
+          ctx.activeOrganizationId && !ctx.isSaasAdmin
+            ? await auditQuery.eq('organization_id', ctx.activeOrganizationId)
+            : await auditQuery;
+        auditLogs = (logsData || []).map((log: Record<string, unknown>) => ({
+          id: String(log.id),
+          tenantId: String(log.organization_id || ''),
+          actorName: String(log.actor_name),
+          actorRole: String(log.actor_role) as UserRole,
+          action: String(log.action),
+          entityType: String(log.entity_type),
+          entityId: String(log.entity_id),
+          deviceId: String(log.device_id_label),
+          reason: String(log.reason),
+          beforeSummary: log.before_summary ? JSON.stringify(log.before_summary) : undefined,
+          afterSummary: log.after_summary ? JSON.stringify(log.after_summary) : undefined,
+          timestampUtc: String(log.timestamp_utc),
+        }));
+      }
+
+      // Qualifications (for requested rider if staff, or linked rider if rider)
+      const targetRider =
+        (requestedRiderId && (ctx.isSaasAdmin || canReadAllOrgRegs || requestedRiderId === ctx.linkedRiderId)
+          ? riders.find((r) => r.id === requestedRiderId)
+          : undefined) ||
+        (ctx.linkedRiderId ? riders.find((r) => r.id === ctx.linkedRiderId) : undefined) ||
+        riders[0];
+
+      let pbp2027;
+      let sr2026;
+      if (targetRider) {
+        const [qualData, pbpCfg, srCfg] = await Promise.all([
+          loadMappedEventsAndResultsForQualification(targetRider.id),
+          loadQualificationConfig('PBP-2027'),
+          loadQualificationConfig('SR-2026'),
+        ]);
+        pbp2027 = evaluateRiderQualification({
+          rider: targetRider,
+          edition: 'PBP-2027',
+          events: qualData.events,
+          results: qualData.results,
+          editionConfig: pbpCfg,
+        });
+        sr2026 = evaluateRiderQualification({
+          rider: targetRider,
+          edition: 'SR-2026',
+          events: qualData.events,
+          results: qualData.results,
+          editionConfig: srCfg,
+        });
+      } else {
+        const fallbackRider: RiderProfile = {
+          id: ctx.userId,
+          fullName: ctx.fullName,
+          email: ctx.email,
+          birthDate: '1990-01-01',
+          cityState: 'Brasil',
+          clubAffiliation: 'Sem vínculo',
+          emergencyContactName: '',
+          emergencyContactPhone: '',
+          participationConsentAt: new Date().toISOString(),
+          marketingOptIn: false,
+          retentionPolicyUntil: '2031-01-01',
+        };
+        pbp2027 = evaluateRiderQualification({
+          rider: fallbackRider,
+          edition: 'PBP-2027',
+          events: [],
+          results: [],
+        });
+        sr2026 = evaluateRiderQualification({
+          rider: fallbackRider,
+          edition: 'SR-2026',
+          events: [],
+          results: [],
+        });
+      }
+
+      res.json({
+        tenants: visibleTenants,
+        ruleVersions,
+        riders,
+        events,
+        routeVersions,
+        controls,
+        registrations,
+        checkins,
+        starts,
+        passages,
+        incidents,
+        abandonments,
+        results,
+        resultRevisions,
+        homologations,
+        ledger,
+        auditLogs,
+        qualifications: {
+          pbp2027,
+          sr2026,
+        },
+      });
+    } catch (err) {
+      sendError(res, err, 'Falha ao carregar dados operacionais do Supabase.');
+    }
+  });
+
+  // POST /api/events (RF-004, RF-005, RN-001, RN-018)
+  app.post('/api/events', async (req, res) => {
+    try {
+      const ctx = await resolveAuthenticatedContext(req);
+      const orgId = ctx.activeOrganizationId;
+      if (!orgId) {
+        throw new HttpError(403, 'Selecione uma organização com vínculo ativo para criar eventos.');
+      }
+      assertPermission(ctx, 'event.write');
+      const admin = getSupabaseAdmin();
+
       const {
         name,
         context,
@@ -217,70 +1359,89 @@ async function startServer() {
         amateurFeeCents?: number;
       };
 
-      const tenant = store.tenants.find((t) => t.id === actor.tenantId);
-      if (!tenant) throw new HttpError(404, 'Organização não encontrada.');
+      const { data: org, error: orgErr } = await admin
+        .from('organizations')
+        .select('*')
+        .eq('id', orgId)
+        .single();
+      if (orgErr || !org) throw new HttpError(404, 'Organização não encontrada.');
 
       // RN-001: Only authorized organization can create official BRM
-      if (context === 'brm' && (!tenant.allowBrm || tenant.authorizationStatus !== 'authorized_brm')) {
+      if (context === 'brm' && (!org.allow_brm || org.authorization_status !== 'authorized_brm')) {
         throw new HttpError(
           403,
-          `RN-001: A organização "${tenant.name}" não possui autorização ACP/Randonneurs Brasil para cadastrar BRM oficial.`,
+          `RN-001: A organização "${org.name}" não possui autorização ACP/Randonneurs Brasil para cadastrar BRM oficial.`,
         );
       }
 
-      if (!name || !nominalDistanceKm || !dateLocal || !startTimeLocal) {
-        throw new HttpError(400, 'Campos obrigatórios ausentes (nome, distância, data e horário).');
+      if (!name || !nominalDistanceKm || !dateLocal || !startTimeLocal || !ruleVersionId) {
+        throw new HttpError(400, 'Campos obrigatórios ausentes (nome, distância, data, horário e regra).');
       }
 
-      const rule = store.ruleVersions.find((r) => r.id === ruleVersionId);
+      const ruleVersions = await loadRuleVersions();
+      const rule = ruleVersions.find((r) => r.id === ruleVersionId);
       if (!rule) throw new HttpError(400, 'Versão de regulamento inválida.');
 
-      // RN-018: Commercial fees disabled on BRM context
       const effectiveFee = context === 'brm' ? 0 : Math.max(0, Number(amateurFeeCents || 0));
-
-      const eventId = uid('evt');
       const tz = timezone || 'America/Sao_Paulo';
-      const newEvent: CyclingEvent = {
-        id: eventId,
-        tenantId: tenant.id,
-        name: name.trim(),
-        context,
-        modality,
-        nominalDistanceKm: Number(nominalDistanceKm),
-        dateLocal,
-        startTimeLocal,
-        timezone: tz,
-        capacity: Math.max(10, Number(capacity || 100)),
-        status: 'published',
-        ruleVersionId: rule.id,
-        sanctionStatus: context === 'brm' ? 'verified_official' : 'amateur_local',
-        sanctionEntity: tenant.sanctionEntity,
-        sanctionReference:
-          context === 'brm'
-            ? `ACP-${tenant.acpCode ?? '000'}-${dateLocal.slice(0, 4)}`
-            : `LOCAL-${dateLocal.slice(0, 4)}`,
-        activeRouteVersionId: null,
-        categories:
-          context === 'brm'
-            ? ['BRM Único']
-            : categories && categories.length > 0
-              ? categories
-              : ['Geral Masculino', 'Geral Feminino'],
-        amateurFeeCents: effectiveFee,
-        createdAtUtc: new Date().toISOString(),
-      };
+      const resolvedCategories =
+        context === 'brm'
+          ? ['BRM Único']
+          : categories && categories.length > 0
+            ? categories
+            : ['Geral Masculino', 'Geral Feminino'];
+
+      const { data: createdEvent, error: evErr } = await admin
+        .from('events')
+        .insert({
+          organization_id: org.id,
+          name: name.trim(),
+          context,
+          modality,
+          nominal_distance_km: Number(nominalDistanceKm),
+          date_local: dateLocal,
+          start_time_local: startTimeLocal,
+          timezone: tz,
+          capacity: Math.max(10, Number(capacity || 100)),
+          status: 'published',
+          rule_version_id: rule.id,
+          categories: resolvedCategories,
+          amateur_fee_cents: effectiveFee,
+          created_by: ctx.userId,
+        })
+        .select('*')
+        .single();
+
+      if (evErr || !createdEvent) {
+        throw new HttpError(400, evErr?.message || 'Erro ao criar evento.');
+      }
+
+      const sanctionReference =
+        context === 'brm'
+          ? `ACP-${org.acp_code ?? '000'}-${dateLocal.slice(0, 4)}`
+          : `LOCAL-${dateLocal.slice(0, 4)}`;
+
+      await admin.from('event_authorizations').insert({
+        organization_id: org.id,
+        event_id: createdEvent.id,
+        issuing_entity: org.sanction_entity || 'Organização Local',
+        external_reference_code: sanctionReference,
+        sanction_status: context === 'brm' ? 'verified_official' : 'amateur_local',
+        authorized_at: dateLocal,
+        verified_by_user_id: ctx.userId,
+      });
 
       const startUtc = buildEventStartUtc(dateLocal, startTimeLocal, tz);
       const initialControls = calculateControlWindows({
-        eventId,
+        eventId: String(createdEvent.id),
         startUtcIso: startUtc,
-        nominalDistanceKm: newEvent.nominalDistanceKm,
+        nominalDistanceKm: Number(createdEvent.nominal_distance_km),
         context,
         rule,
         controls: [
           {
             name: 'Largada Oficial',
-            locationLabel: tenant.cityState,
+            locationLabel: String(org.city_state),
             cumulativeKm: 0,
             type: 'largada',
             isSecret: false,
@@ -289,8 +1450,8 @@ async function startServer() {
           },
           {
             name: 'PC1 · Ponto Intermediário',
-            locationLabel: `Km ${Math.round(newEvent.nominalDistanceKm / 2)}`,
-            cumulativeKm: Math.round(newEvent.nominalDistanceKm / 2),
+            locationLabel: `Km ${Math.round(Number(createdEvent.nominal_distance_km) / 2)}`,
+            cumulativeKm: Math.round(Number(createdEvent.nominal_distance_km) / 2),
             type: context === 'brm' ? 'controle_humano' : 'controle_digital',
             isSecret: false,
             evidenceRequired: context === 'brm' ? 'cartao_passaporte' : 'qr_digital',
@@ -298,8 +1459,8 @@ async function startServer() {
           },
           {
             name: 'Chegada Oficial',
-            locationLabel: tenant.cityState,
-            cumulativeKm: newEvent.nominalDistanceKm,
+            locationLabel: String(org.city_state),
+            cumulativeKm: Number(createdEvent.nominal_distance_km),
             type: 'chegada',
             isSecret: false,
             evidenceRequired: context === 'brm' ? 'cartao_passaporte' : 'qr_digital',
@@ -308,79 +1469,153 @@ async function startServer() {
         ],
       });
 
-      store.events.unshift(newEvent);
-      store.controls.push(...initialControls);
-      appendAudit({
-        tenantId: tenant.id,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      const insertedControls: ControlPoint[] = [];
+      for (const ctrl of initialControls) {
+        const { data: ctrlRow, error: ctrlErr } = await admin
+          .from('controls')
+          .insert({
+            organization_id: org.id,
+            event_id: createdEvent.id,
+            order_index: ctrl.orderIndex,
+            name: ctrl.name,
+            location_label: ctrl.locationLabel,
+            location_geog: `SRID=4326;POINT(${(-46.63 + ctrl.orderIndex * 0.05).toFixed(5)} ${(-23.55 + ctrl.orderIndex * 0.03).toFixed(5)})`,
+            cumulative_km: ctrl.cumulativeKm,
+            control_type: ctrl.type,
+            is_secret: ctrl.isSecret,
+            evidence_required: ctrl.evidenceRequired,
+            instructions: ctrl.instructions,
+          })
+          .select('*')
+          .single();
+        if (ctrlErr || !ctrlRow) {
+          throw new HttpError(500, ctrlErr?.message || 'Erro ao persistir controles iniciais.');
+        }
+
+        await admin.from('control_windows').insert({
+          organization_id: org.id,
+          event_id: createdEvent.id,
+          control_id: ctrlRow.id,
+          rule_version_id: rule.id,
+          formula_version: ctrl.formulaVersion,
+          open_time_utc: ctrl.openTimeUtc,
+          close_time_utc: ctrl.closeTimeUtc,
+        });
+
+        insertedControls.push({ ...ctrl, id: String(ctrlRow.id) });
+      }
+
+      await insertAuditLog({
+        organizationId: String(org.id),
+        ctx,
         action: 'EVENT_CREATED',
         entityType: 'event',
-        entityId: newEvent.id,
-        deviceId: actor.deviceId,
+        entityId: String(createdEvent.id),
         reason: `Criação de evento ${context.toUpperCase()} com regra pinada ${rule.versionLabel}`,
-        afterSummary: `${newEvent.name} (${newEvent.nominalDistanceKm}km)`,
+        afterSummary: `${createdEvent.name} (${createdEvent.nominal_distance_km}km)`,
       });
-      saveStore(store);
 
-      res.status(201).json({ event: newEvent, controls: initialControls });
+      res.status(201).json({
+        event: {
+          id: String(createdEvent.id),
+          tenantId: String(createdEvent.organization_id),
+          name: String(createdEvent.name),
+          context: createdEvent.context,
+          modality: createdEvent.modality,
+          nominalDistanceKm: Number(createdEvent.nominal_distance_km),
+          dateLocal: String(createdEvent.date_local),
+          startTimeLocal: String(createdEvent.start_time_local).slice(0, 5),
+          timezone: String(createdEvent.timezone),
+          capacity: Number(createdEvent.capacity),
+          status: createdEvent.status,
+          ruleVersionId: String(createdEvent.rule_version_id),
+          sanctionStatus: context === 'brm' ? 'verified_official' : 'amateur_local',
+          sanctionEntity: String(org.sanction_entity),
+          sanctionReference,
+          activeRouteVersionId: null,
+          categories: resolvedCategories,
+          amateurFeeCents: effectiveFee,
+          createdAtUtc: String(createdEvent.created_at),
+        },
+        controls: insertedControls,
+      });
     } catch (err) {
-      if (err instanceof HttpError) {
-        res.status(err.status).json({ error: err.message });
-      } else {
-        res.status(500).json({ error: 'Erro interno ao criar evento.' });
-      }
+      sendError(res, err, 'Erro interno ao criar evento.');
     }
   });
 
   // PATCH /api/events/:id/status
-  app.patch('/api/events/:id/status', (req, res) => {
+  app.patch('/api/events/:id/status', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'event.write');
+
+      if (ev.status === 'closed' || ev.status === 'archived') {
+        throw new HttpError(
+          409,
+          'Princípio de imutabilidade: prova encerrada não pode ser reaberta retroativamente.',
+        );
+      }
+
       const { status, reason } = req.body as { status: CyclingEvent['status']; reason?: string };
+      const prevStatus = String(ev.status);
 
-      if (event.status === 'closed' || event.status === 'archived') {
-        throw new HttpError(409, 'Princípio de imutabilidade: prova encerrada não pode ser reaberta retroativamente.');
+      const { data: updated, error: updErr } = await admin
+        .from('events')
+        .update({
+          status,
+          closed_at: status === 'closed' ? new Date().toISOString() : null,
+        })
+        .eq('id', ev.id)
+        .select('*')
+        .single();
+      if (updErr || !updated) throw new HttpError(400, updErr?.message || 'Falha ao atualizar status.');
+
+      if (status === 'closed' && ev.active_route_version_id) {
+        await admin
+          .from('route_versions')
+          .update({ is_frozen: true })
+          .eq('id', ev.active_route_version_id);
       }
 
-      const prevStatus = event.status;
-      event.status = status;
-
-      if (status === 'closed' && event.activeRouteVersionId) {
-        const rv = store.routeVersions.find((r) => r.id === event.activeRouteVersionId);
-        if (rv) rv.frozen = true;
-      }
-
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'EVENT_STATUS_CHANGED',
         entityType: 'event',
-        entityId: event.id,
-        deviceId: actor.deviceId,
+        entityId: String(ev.id),
         reason: reason || 'Atualização de ciclo de vida do evento',
         beforeSummary: `status=${prevStatus}`,
         afterSummary: `status=${status}`,
       });
-      saveStore(store);
-      res.json({ event });
+
+      res.json({ event: updated });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao atualizar status do evento.' });
+      sendError(res, err, 'Erro ao atualizar status do evento.');
     }
   });
 
-  // POST /api/events/:id/routes/import-gpx (RF-006, RF-007)
-  app.post('/api/events/:id/routes/import-gpx', (req, res) => {
+  // POST /api/events/:id/routes/import-gpx (RF-006, RF-007 -> Private Storage + PostGIS LineString)
+  app.post('/api/events/:id/routes/import-gpx', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'route.write');
 
-      if (event.status === 'closed' || event.status === 'archived') {
+      if (ev.status === 'closed' || ev.status === 'archived') {
         throw new HttpError(409, 'RF-007: Percurso congelado porque o evento já foi encerrado.');
       }
 
@@ -390,8 +1625,13 @@ async function startServer() {
         justification?: string;
       };
 
-      const existingVersions = store.routeVersions.filter((r) => r.eventId === event.id);
-      if (existingVersions.length > 0 && (!justification || justification.trim().length < 5)) {
+      const { data: existingVersions } = await admin
+        .from('route_versions')
+        .select('id, version_number')
+        .eq('event_id', ev.id)
+        .order('version_number', { ascending: false });
+
+      if ((existingVersions?.length ?? 0) > 0 && (!justification || justification.trim().length < 5)) {
         throw new HttpError(
           400,
           'RF-007: Alterações de percurso após publicação exigem justificativa auditada.',
@@ -403,143 +1643,288 @@ async function startServer() {
         throw new HttpError(400, parsed.error || 'GPX inválido.');
       }
 
+      const versionNumber = ((existingVersions?.[0]?.version_number as number | undefined) ?? 0) + 1;
+      const safeFileName = (fileName || `percurso_v${versionNumber}.gpx`).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const objectPath = `${ev.organization_id}/${ev.id}/v${versionNumber}_${Date.now()}_${safeFileName}`;
+      const gpxBuffer = Buffer.from(gpxXml, 'utf8');
+      const checksum = sha256Hex(gpxXml);
+
+      const { error: uploadErr } = await admin.storage
+        .from('gpx-routes')
+        .upload(objectPath, gpxBuffer, {
+          contentType: 'application/gpx+xml',
+          upsert: false,
+        });
+      if (uploadErr) {
+        throw new HttpError(500, `Falha ao enviar GPX ao Storage privado: ${uploadErr.message}`);
+      }
+
+      const { data: fileRow, error: fileErr } = await admin
+        .from('files')
+        .insert({
+          organization_id: ev.organization_id,
+          file_category: 'gpx_route',
+          storage_bucket: 'gpx-routes',
+          storage_object_path: objectPath,
+          original_file_name: safeFileName,
+          mime_type: 'application/gpx+xml',
+          byte_size: gpxBuffer.byteLength,
+          sha256_checksum: checksum,
+          uploaded_by_user_id: ctx.userId,
+        })
+        .select('*')
+        .single();
+
+      if (fileErr || !fileRow) {
+        throw new HttpError(500, `Falha ao registrar metadados do arquivo GPX: ${fileErr?.message || ''}`);
+      }
+
       const discrepancyPct =
-        Math.abs(parsed.technicalDistanceKm - event.nominalDistanceKm) / event.nominalDistanceKm;
+        Math.abs(parsed.technicalDistanceKm - Number(ev.nominal_distance_km)) /
+        Number(ev.nominal_distance_km);
       const distanceDiscrepancyFlag = discrepancyPct > 0.08;
+      const routeEwkt = buildRouteEwkt(parsed.trackPoints);
+      const finalJustification = justification?.trim() || 'Importação inicial de percurso GPX';
 
-      const versionNumber = existingVersions.length + 1;
-      const newVersionId = uid('rv');
-      const newRoute = {
-        id: newVersionId,
-        eventId: event.id,
-        versionNumber,
-        fileName: fileName || `percurso_v${versionNumber}.gpx`,
-        originalGpxXml: gpxXml,
-        technicalDistanceKm: parsed.technicalDistanceKm,
-        elevationGainM: parsed.elevationGainM,
-        pointCount: parsed.pointCount,
-        duplicatePointsDetected: parsed.duplicatePointsDetected,
-        distanceDiscrepancyFlag,
-        justification: justification?.trim() || 'Importação inicial de percurso GPX',
-        frozen: false,
-        createdAt: new Date().toISOString(),
-        createdBy: actor.actorName,
-        previewPoints: parsed.previewPoints,
-      };
+      const { data: rvRow, error: rvErr } = await admin
+        .from('route_versions')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          version_number: versionNumber,
+          gpx_file_id: fileRow.id,
+          route_geometry: routeEwkt,
+          technical_distance_km: parsed.technicalDistanceKm,
+          elevation_gain_m: parsed.elevationGainM,
+          point_count: parsed.pointCount,
+          duplicate_points_detected: parsed.duplicatePointsDetected,
+          distance_discrepancy_flag: distanceDiscrepancyFlag,
+          justification: finalJustification,
+          is_frozen: false,
+          created_by_user_id: ctx.userId,
+        })
+        .select('*')
+        .single();
 
-      store.routeVersions.unshift(newRoute);
-      event.activeRouteVersionId = newVersionId;
+      if (rvErr || !rvRow) {
+        throw new HttpError(400, `Erro ao salvar versão de percurso PostGIS: ${rvErr?.message || ''}`);
+      }
 
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      gpxPreviewCache.set(`${fileRow.id}:${checksum}`, parsed.previewPoints);
+
+      await admin
+        .from('events')
+        .update({ active_route_version_id: rvRow.id })
+        .eq('id', ev.id);
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'ROUTE_GPX_IMPORTED',
         entityType: 'route_version',
-        entityId: newVersionId,
-        deviceId: actor.deviceId,
-        reason: newRoute.justification,
+        entityId: String(rvRow.id),
+        reason: finalJustification,
         afterSummary: `v${versionNumber}: ${parsed.technicalDistanceKm}km / D+ ${parsed.elevationGainM}m`,
       });
-      saveStore(store);
 
-      res.status(201).json({ routeVersion: newRoute });
+      res.status(201).json({
+        routeVersion: {
+          id: String(rvRow.id),
+          eventId: String(ev.id),
+          versionNumber,
+          fileName: safeFileName,
+          originalGpxXml: '',
+          technicalDistanceKm: parsed.technicalDistanceKm,
+          elevationGainM: parsed.elevationGainM,
+          pointCount: parsed.pointCount,
+          duplicatePointsDetected: parsed.duplicatePointsDetected,
+          distanceDiscrepancyFlag,
+          justification: finalJustification,
+          frozen: false,
+          createdAt: String(rvRow.created_at),
+          createdBy: ctx.fullName,
+          previewPoints: parsed.previewPoints,
+        },
+      });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao importar arquivo GPX.' });
+      sendError(res, err, 'Erro ao importar arquivo GPX.');
     }
   });
 
   // POST /api/events/:id/controls (RF-008, RF-009, RF-014)
-  app.post('/api/events/:id/controls', (req, res) => {
+  app.post('/api/events/:id/controls', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'route.write');
 
-      if (event.status === 'closed' || event.status === 'archived') {
+      if (ev.status === 'closed' || ev.status === 'archived') {
         throw new HttpError(409, 'Controles não podem ser alterados após o encerramento da prova.');
       }
 
-      const { name, locationLabel, cumulativeKm, type, isSecret, evidenceRequired, instructions } =
-        req.body as {
-          name: string;
-          locationLabel: string;
-          cumulativeKm: number;
-          type: ControlType;
-          isSecret?: boolean;
-          evidenceRequired: EvidenceRequirement;
-          instructions?: string;
-        };
+      const {
+        name,
+        locationLabel,
+        cumulativeKm,
+        type,
+        isSecret,
+        evidenceRequired,
+        instructions,
+        lat,
+        lon,
+      } = req.body as {
+        name: string;
+        locationLabel: string;
+        cumulativeKm: number;
+        type: ControlType;
+        isSecret?: boolean;
+        evidenceRequired: EvidenceRequirement;
+        instructions?: string;
+        lat?: number;
+        lon?: number;
+      };
 
       if (!name || cumulativeKm === undefined || Number.isNaN(Number(cumulativeKm))) {
         throw new HttpError(400, 'Nome do controle e quilometragem acumulada são obrigatórios.');
       }
 
-      const rule = store.ruleVersions.find((r) => r.id === event.ruleVersionId);
-      const existing = store.controls.filter((c) => c.eventId === event.id);
-      const startUtc = buildEventStartUtc(event.dateLocal, event.startTimeLocal, event.timezone);
+      const [rules, existingRes] = await Promise.all([
+        loadRuleVersions(),
+        admin
+          .from('controls')
+          .select('*')
+          .eq('event_id', ev.id)
+          .order('cumulative_km', { ascending: true }),
+      ]);
+      const rule = rules.find((r) => r.id === String(ev.rule_version_id));
+      const existing = existingRes.data || [];
 
-      const merged = [
-        ...existing.map((c) => ({
-          id: c.id,
-          name: c.name,
-          locationLabel: c.locationLabel,
-          cumulativeKm: c.cumulativeKm,
-          type: c.type,
-          isSecret: c.isSecret,
-          evidenceRequired: c.evidenceRequired,
-          instructions: c.instructions,
-        })),
-        {
-          id: uid('ctrl'),
+      const safeLon = Number.isFinite(lon) ? Number(lon) : -46.63;
+      const safeLat = Number.isFinite(lat) ? Number(lat) : -23.55;
+
+      const tempOrder = existing.length + 100;
+      const { data: insertedCtrl, error: insErr } = await admin
+        .from('controls')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          route_version_id: ev.active_route_version_id || null,
+          order_index: tempOrder,
           name: name.trim(),
-          locationLabel: locationLabel?.trim() || `Km ${cumulativeKm}`,
-          cumulativeKm: Number(cumulativeKm),
-          type,
-          isSecret: Boolean(isSecret) || type === 'controle_secreto',
-          evidenceRequired: evidenceRequired || 'cartao_passaporte',
+          location_label: locationLabel?.trim() || `Km ${cumulativeKm}`,
+          location_geog: `SRID=4326;POINT(${safeLon.toFixed(6)} ${safeLat.toFixed(6)})`,
+          cumulative_km: Number(cumulativeKm),
+          control_type: type,
+          is_secret: Boolean(isSecret) || type === 'controle_secreto',
+          evidence_required: evidenceRequired || 'cartao_passaporte',
           instructions: instructions?.trim() || 'Seguir protocolo padrão do controle.',
-        },
-      ];
+        })
+        .select('*')
+        .single();
 
+      if (insErr || !insertedCtrl) {
+        throw new HttpError(400, insErr?.message || 'Falha ao inserir ponto de controle.');
+      }
+
+      // If fiscal creates/adds or organizer wants immediate access for assigned fiscal
+      if (insertedCtrl.is_secret && ctx.activeMembership) {
+        await admin.from('control_assignments').upsert(
+          {
+            organization_id: ev.organization_id,
+            event_id: ev.id,
+            control_id: insertedCtrl.id,
+            membership_id: ctx.activeMembership.membershipId,
+            is_active: true,
+            assigned_by_user_id: ctx.userId,
+          },
+          { onConflict: 'control_id,membership_id' },
+        );
+      }
+
+      const allControls = [...existing, insertedCtrl];
+      const startUtc = buildEventStartUtc(
+        String(ev.date_local),
+        String(ev.start_time_local).slice(0, 5),
+        String(ev.timezone),
+      );
       const recalculated = calculateControlWindows({
-        eventId: event.id,
+        eventId: String(ev.id),
         startUtcIso: startUtc,
-        nominalDistanceKm: event.nominalDistanceKm,
-        context: event.context,
+        nominalDistanceKm: Number(ev.nominal_distance_km),
+        context: ev.context as EventContext,
         rule,
-        controls: merged,
+        controls: allControls.map((c) => ({
+          id: String(c.id),
+          name: String(c.name),
+          locationLabel: String(c.location_label),
+          cumulativeKm: Number(c.cumulative_km),
+          type: String(c.control_type) as ControlType,
+          isSecret: Boolean(c.is_secret),
+          evidenceRequired: String(c.evidence_required) as EvidenceRequirement,
+          instructions: String(c.instructions || ''),
+        })),
       });
 
-      store.controls = [...store.controls.filter((c) => c.eventId !== event.id), ...recalculated];
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      // Avoid unique (event_id, order_index) collision during reorder by shifting then setting final order_index
+      for (let i = 0; i < recalculated.length; i++) {
+        await admin
+          .from('controls')
+          .update({ order_index: 1000 + i + 1 })
+          .eq('id', recalculated[i].id);
+      }
+      for (const ctrl of recalculated) {
+        await admin
+          .from('controls')
+          .update({ order_index: ctrl.orderIndex })
+          .eq('id', ctrl.id);
+        await admin.from('control_windows').upsert(
+          {
+            organization_id: ev.organization_id,
+            event_id: ev.id,
+            control_id: ctrl.id,
+            rule_version_id: ev.rule_version_id,
+            formula_version: ctrl.formulaVersion,
+            open_time_utc: ctrl.openTimeUtc,
+            close_time_utc: ctrl.closeTimeUtc,
+            calculated_at: new Date().toISOString(),
+          },
+          { onConflict: 'control_id' },
+        );
+      }
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'CONTROL_ADDED_RECALCULATED',
         entityType: 'event',
-        entityId: event.id,
-        deviceId: actor.deviceId,
-        reason: `Adição do ponto "${name}" (km ${cumulativeKm}) com recálculo pelo motor ${rule?.versionLabel}`,
+        entityId: String(ev.id),
+        reason: `Adição do ponto "${name}" (km ${cumulativeKm}) com recálculo pelo motor ${rule?.versionLabel ?? ''}`,
         afterSummary: `Total de controles: ${recalculated.length}`,
       });
-      saveStore(store);
 
       res.status(201).json({ controls: recalculated });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao cadastrar ponto de controle.' });
+      sendError(res, err, 'Erro ao cadastrar ponto de controle.');
     }
   });
 
   // POST /api/events/:id/registrations (RF-010, RN-016, RN-018)
-  app.post('/api/events/:id/registrations', (req, res) => {
+  app.post('/api/events/:id/registrations', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = store.events.find((e) => e.id === req.params.id);
-      if (!event) throw new HttpError(404, 'Evento não encontrado.');
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
 
       const { riderId, category, termsAccepted } = req.body as {
         riderId: string;
@@ -547,21 +1932,42 @@ async function startServer() {
         termsAccepted: boolean;
       };
 
+      const isStaff =
+        ctx.isSaasAdmin ||
+        ctx.memberships.some(
+          (m) =>
+            m.organizationId === String(ev.organization_id) &&
+            m.permissions.includes('registration.write'),
+        );
+      const isSelfRider = ctx.linkedRiderId === riderId;
+
+      if (!isStaff && !isSelfRider) {
+        throw new HttpError(403, 'Sem autorização para inscrever este ciclista.');
+      }
       if (!termsAccepted) {
         throw new HttpError(400, 'Aceite explícito dos termos de participação é obrigatório.');
       }
 
-      const rider = store.riders.find((r) => r.id === riderId);
-      if (!rider) throw new HttpError(404, 'Ciclista não encontrado.');
+      const { data: rider, error: riderErr } = await admin
+        .from('riders')
+        .select('*')
+        .eq('id', riderId)
+        .single();
+      if (riderErr || !rider) throw new HttpError(404, 'Ciclista não encontrado.');
 
-      const existing = store.registrations.find(
-        (r) => r.eventId === event.id && r.riderId === rider.id && r.status !== 'cancelled',
-      );
-      if (existing) throw new HttpError(409, 'Ciclista já possui inscrição ativa neste evento.');
+      const { data: existingRegs } = await admin
+        .from('registrations')
+        .select('id, status, rider_id')
+        .eq('event_id', ev.id);
 
-      const rule = store.ruleVersions.find((r) => r.id === event.ruleVersionId);
-      const minAge = rule?.parameters?.minAgeYears ?? (event.context === 'brm' ? 18 : 16);
-      const riderAge = calculateAgeAtDate(rider.birthDate, event.dateLocal);
+      if ((existingRegs || []).some((r) => r.rider_id === rider.id && r.status !== 'cancelled')) {
+        throw new HttpError(409, 'Ciclista já possui inscrição ativa neste evento.');
+      }
+
+      const rules = await loadRuleVersions();
+      const rule = rules.find((r) => r.id === String(ev.rule_version_id));
+      const minAge = rule?.parameters?.minAgeYears ?? (ev.context === 'brm' ? 18 : 16);
+      const riderAge = calculateAgeAtDate(String(rider.birth_date), String(ev.date_local));
       if (riderAge < minAge) {
         throw new HttpError(
           400,
@@ -569,61 +1975,122 @@ async function startServer() {
         );
       }
 
-      const activeCount = store.registrations.filter(
-        (r) => r.eventId === event.id && (r.status === 'confirmed' || r.status === 'pre_registered'),
+      const activeCount = (existingRegs || []).filter(
+        (r) => r.status === 'confirmed' || r.status === 'pre_registered',
       ).length;
-      const isWaitlist = activeCount >= event.capacity;
+      const isWaitlist = activeCount >= Number(ev.capacity);
+      const waitlistPosition = isWaitlist
+        ? (existingRegs || []).filter((r) => r.status === 'waitlist').length + 1
+        : null;
 
-      const nextBib = String(101 + store.registrations.filter((r) => r.eventId === event.id).length);
-      const regId = uid('reg');
-      const newReg = {
-        id: regId,
-        eventId: event.id,
-        tenantId: event.tenantId,
-        riderId: rider.id,
-        bibNumber: nextBib,
-        category: event.context === 'brm' ? 'BRM Único' : category || event.categories[0] || 'Geral',
-        status: isWaitlist
-          ? ('waitlist' as const)
-          : event.context === 'amateur' && event.amateurFeeCents > 0
-            ? ('pre_registered' as const)
-            : ('confirmed' as const),
-        termsAcceptedAt: new Date().toISOString(),
-        paymentStatus:
-          event.context === 'brm'
-            ? ('not_applicable_brm' as const)
-            : event.amateurFeeCents > 0
-              ? ('pending' as const)
-              : ('paid' as const),
-        amountCents: event.context === 'brm' ? 0 : event.amateurFeeCents,
-        createdAt: new Date().toISOString(),
-      };
+      const nextBib = String(101 + (existingRegs || []).length);
+      const feeCents = ev.context === 'brm' ? 0 : Number(ev.amateur_fee_cents || 0);
+      const paymentStatus =
+        ev.context === 'brm'
+          ? 'not_applicable_brm'
+          : feeCents > 0
+            ? 'pending'
+            : 'paid';
+      const regStatus = isWaitlist
+        ? 'waitlist'
+        : ev.context === 'amateur' && feeCents > 0
+          ? 'pre_registered'
+          : 'confirmed';
 
-      store.registrations.push(newReg);
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      const nowIso = new Date().toISOString();
+      const { data: newReg, error: regErr } = await admin
+        .from('registrations')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          rider_id: rider.id,
+          bib_number: nextBib,
+          category:
+            ev.context === 'brm'
+              ? 'BRM Único'
+              : category ||
+                (Array.isArray(ev.categories) && ev.categories[0] ? String(ev.categories[0]) : 'Geral'),
+          status: regStatus,
+          payment_status: paymentStatus,
+          fee_cents: feeCents,
+          discount_cents: 0,
+          is_courtesy: false,
+          waitlist_position: waitlistPosition,
+          terms_accepted_at: nowIso,
+        })
+        .select('*')
+        .single();
+
+      if (regErr || !newReg) {
+        throw new HttpError(400, regErr?.message || 'Erro ao salvar inscrição.');
+      }
+
+      await Promise.all([
+        admin.from('registration_consents').insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          registration_id: newReg.id,
+          rider_id: rider.id,
+          consent_type: 'participation_terms',
+          legal_basis: 'contract_execution',
+          consent_version: rule?.versionLabel || 'v1',
+          accepted: true,
+          accepted_at_utc: nowIso,
+        }),
+        admin.from('organization_riders').upsert(
+          {
+            organization_id: ev.organization_id,
+            rider_id: rider.id,
+            status: 'active',
+          },
+          { onConflict: 'organization_id,rider_id' },
+        ),
+      ]);
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'REGISTRATION_CREATED',
         entityType: 'registration',
-        entityId: regId,
-        deviceId: actor.deviceId,
-        reason: `Inscrição #${nextBib} para ${rider.fullName}`,
-        afterSummary: `status=${newReg.status}, payment=${newReg.paymentStatus}`,
+        entityId: String(newReg.id),
+        reason: `Inscrição #${nextBib} para ${rider.full_name}`,
+        afterSummary: `status=${newReg.status}, payment=${newReg.payment_status}`,
       });
-      saveStore(store);
 
-      res.status(201).json({ registration: newReg });
+      res.status(201).json({
+        registration: {
+          id: String(newReg.id),
+          eventId: String(newReg.event_id),
+          tenantId: String(newReg.organization_id),
+          riderId: String(newReg.rider_id),
+          bibNumber: String(newReg.bib_number),
+          category: String(newReg.category),
+          status: newReg.status,
+          termsAcceptedAt: String(newReg.terms_accepted_at),
+          paymentStatus: newReg.payment_status,
+          amountCents: Number(newReg.fee_cents || 0),
+          createdAt: String(newReg.created_at),
+        },
+      });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao criar inscrição.' });
+      sendError(res, err, 'Erro ao criar inscrição.');
     }
   });
 
   // POST /api/webhooks/payment (Idempotent amateur payment confirmation, enforcing RN-018)
-  app.post('/api/webhooks/payment', (req, res) => {
+  app.post('/api/webhooks/payment', async (req, res) => {
     try {
-      const store = getStore();
+      const admin = getSupabaseAdmin();
+      const configuredSecret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+      const providedSecret = String(req.headers['x-webhook-secret'] || '').trim();
+
+      let ctx: AuthenticatedContext | null = null;
+      const secretOk = Boolean(configuredSecret && providedSecret && providedSecret === configuredSecret);
+      if (!secretOk) {
+        // Fallback: authenticated org staff with finance.write triggering manual/sandbox reconciliation
+        ctx = await resolveAuthenticatedContext(req);
+      }
+
       const { registrationId, idempotencyKey, providerRef } = req.body as {
         registrationId: string;
         idempotencyKey: string;
@@ -632,48 +2099,116 @@ async function startServer() {
 
       if (!idempotencyKey) throw new HttpError(400, 'Chave de idempotência obrigatória no webhook.');
 
-      const dup = store.ledger.find((l) => l.idempotencyKey === idempotencyKey);
-      if (dup) {
-        res.json({ duplicate: true, entry: dup });
+      const { data: dupPayment } = await admin
+        .from('payments')
+        .select('*')
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+      if (dupPayment) {
+        res.json({ duplicate: true, entry: dupPayment });
         return;
       }
 
-      const reg = store.registrations.find((r) => r.id === registrationId);
-      if (!reg) throw new HttpError(404, 'Inscrição não encontrada.');
-      const event = store.events.find((e) => e.id === reg.eventId);
-      if (event?.context === 'brm') {
+      const { data: reg, error: regErr } = await admin
+        .from('registrations')
+        .select('*')
+        .eq('id', registrationId)
+        .single();
+      if (regErr || !reg) throw new HttpError(404, 'Inscrição não encontrada.');
+
+      if (ctx) {
+        assertOrgPermission(ctx, String(reg.organization_id), 'finance.write');
+      }
+
+      const { data: ev } = await admin
+        .from('events')
+        .select('id, context')
+        .eq('id', reg.event_id)
+        .single();
+      if (ev?.context === 'brm') {
         throw new HttpError(403, 'RN-018: Cobrança SaaS/gateway desabilitada para eventos BRM.');
       }
 
-      reg.paymentStatus = 'paid';
-      reg.status = 'confirmed';
-      const entry = {
-        id: uid('led'),
-        eventId: reg.eventId,
-        tenantId: reg.tenantId,
-        registrationId: reg.id,
-        type: 'payment' as const,
-        amountCents: reg.amountCents,
-        providerRef: providerRef || `PIX-${Date.now().toString(36).toUpperCase()}`,
-        idempotencyKey,
-        status: 'reconciled' as const,
-        createdAtUtc: new Date().toISOString(),
-      };
-      store.ledger.push(entry);
-      saveStore(store);
-      res.status(201).json({ duplicate: false, entry, registration: reg });
+      const grossCents = Math.max(1, Number(reg.fee_cents) - Number(reg.discount_cents || 0));
+      const nowIso = new Date().toISOString();
+      const ref = providerRef || `PIX-${Date.now().toString(36).toUpperCase()}`;
+
+      const { data: paymentRow, error: payErr } = await admin
+        .from('payments')
+        .insert({
+          organization_id: reg.organization_id,
+          event_id: reg.event_id,
+          idempotency_key: idempotencyKey,
+          provider_name: 'pix_gateway',
+          provider_reference: ref,
+          gross_amount_cents: grossCents,
+          status: 'reconciled',
+          paid_at_utc: nowIso,
+        })
+        .select('*')
+        .single();
+
+      if (payErr || !paymentRow) {
+        throw new HttpError(400, payErr?.message || 'Erro ao registrar pagamento.');
+      }
+
+      const { data: txRow, error: txErr } = await admin
+        .from('financial_transactions')
+        .insert({
+          organization_id: reg.organization_id,
+          event_id: reg.event_id,
+          registration_id: reg.id,
+          payment_id: paymentRow.id,
+          idempotency_key: `tx-${idempotencyKey}`,
+          transaction_type: 'payment',
+          amount_cents: grossCents,
+          currency_code: 'BRL',
+          description: `Conciliação ${ref}`,
+          recorded_by_user_id: ctx?.userId ?? null,
+          created_at_utc: nowIso,
+        })
+        .select('*')
+        .single();
+
+      if (txErr || !txRow) {
+        throw new HttpError(400, txErr?.message || 'Erro ao registrar lançamento financeiro.');
+      }
+
+      await admin.from('financial_allocations').insert({
+        organization_id: reg.organization_id,
+        event_id: reg.event_id,
+        payment_id: paymentRow.id,
+        transaction_id: txRow.id,
+        registration_id: reg.id,
+        allocated_cents: grossCents,
+      });
+
+      const { data: updatedReg } = await admin
+        .from('registrations')
+        .update({ payment_status: 'paid', status: 'confirmed' })
+        .eq('id', reg.id)
+        .select('*')
+        .single();
+
+      res.status(201).json({ duplicate: false, entry: txRow, registration: updatedReg });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao processar webhook de pagamento.' });
+      sendError(res, err, 'Erro ao processar webhook de pagamento.');
     }
   });
 
   // POST /api/events/:id/checkins (RF-011)
-  app.post('/api/events/:id/checkins', (req, res) => {
+  app.post('/api/events/:id/checkins', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'operation.checkin');
+
       const {
         registrationId,
         helmetChecked,
@@ -690,11 +2225,16 @@ async function startServer() {
         identityVerified: boolean;
       };
 
-      const reg = store.registrations.find((r) => r.id === registrationId && r.eventId === event.id);
+      const { data: reg } = await admin
+        .from('registrations')
+        .select('*')
+        .eq('id', registrationId)
+        .eq('event_id', ev.id)
+        .maybeSingle();
       if (!reg) throw new HttpError(404, 'Inscrição não encontrada.');
 
       if (
-        event.context === 'brm' &&
+        ev.context === 'brm' &&
         (!helmetChecked || !frontLightChecked || !rearLightChecked || !reflectiveVestChecked || !identityVerified)
       ) {
         throw new HttpError(
@@ -703,181 +2243,261 @@ async function startServer() {
         );
       }
 
-      const existing = store.checkins.find((c) => c.registrationId === reg.id);
+      const { data: existing } = await admin
+        .from('checkins')
+        .select('*')
+        .eq('registration_id', reg.id)
+        .maybeSingle();
       if (existing) {
         res.json({ checkin: existing, duplicate: true });
         return;
       }
 
-      const checkin = {
-        id: uid('chk'),
-        eventId: event.id,
-        registrationId: reg.id,
-        riderId: reg.riderId,
-        helmetChecked: Boolean(helmetChecked),
-        frontLightChecked: Boolean(frontLightChecked),
-        rearLightChecked: Boolean(rearLightChecked),
-        reflectiveVestChecked: Boolean(reflectiveVestChecked),
-        identityVerified: Boolean(identityVerified),
-        operatorName: actor.actorName,
-        recordedAtUtc: new Date().toISOString(),
-      };
-      store.checkins.push(checkin);
-      saveStore(store);
+      const { data: checkin, error: chkErr } = await admin
+        .from('checkins')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          registration_id: reg.id,
+          rider_id: reg.rider_id,
+          helmet_checked: Boolean(helmetChecked),
+          front_light_checked: Boolean(frontLightChecked),
+          rear_light_checked: Boolean(rearLightChecked),
+          reflective_vest_checked: Boolean(reflectiveVestChecked),
+          identity_verified: Boolean(identityVerified),
+          operator_user_id: ctx.userId,
+          operator_name: ctx.fullName,
+        })
+        .select('*')
+        .single();
+
+      if (chkErr || !checkin) {
+        throw new HttpError(400, chkErr?.message || 'Erro ao gravar check-in.');
+      }
+
       res.status(201).json({ checkin });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao registrar check-in.' });
+      sendError(res, err, 'Erro ao registrar check-in.');
     }
   });
 
   // POST /api/events/:id/starts (RF-012)
-  app.post('/api/events/:id/starts', (req, res) => {
+  app.post('/api/events/:id/starts', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
-      const { registrationId, waveName } = req.body as { registrationId: string; waveName?: string };
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'operation.checkin');
 
-      const reg = store.registrations.find((r) => r.id === registrationId && r.eventId === event.id);
+      const { registrationId, waveName } = req.body as { registrationId: string; waveName?: string };
+      const { data: reg } = await admin
+        .from('registrations')
+        .select('*')
+        .eq('id', registrationId)
+        .eq('event_id', ev.id)
+        .maybeSingle();
       if (!reg) throw new HttpError(404, 'Inscrição não encontrada.');
 
-      const existing = store.starts.find((s) => s.registrationId === reg.id);
+      const { data: existing } = await admin
+        .from('start_records')
+        .select('*')
+        .eq('registration_id', reg.id)
+        .maybeSingle();
       if (existing) {
         res.json({ start: existing, duplicate: true });
         return;
       }
 
-      const officialStartUtc = buildEventStartUtc(event.dateLocal, event.startTimeLocal, event.timezone);
-      const start = {
-        id: uid('str'),
-        eventId: event.id,
-        registrationId: reg.id,
-        riderId: reg.riderId,
-        waveName: waveName || 'Pelotão Principal',
-        officialStartUtc,
-        operatorName: actor.actorName,
-      };
-      store.starts.push(start);
+      const officialStartUtc = buildEventStartUtc(
+        String(ev.date_local),
+        String(ev.start_time_local).slice(0, 5),
+        String(ev.timezone),
+      );
 
-      // Also append start control passage automatically if start control exists
-      const startCtrl = store.controls.find((c) => c.eventId === event.id && c.type === 'largada');
-      if (startCtrl) {
-        store.passages.push({
-          id: uid('pas'),
-          idempotencyKey: `start-${reg.id}`,
-          eventId: event.id,
-          tenantId: event.tenantId,
-          controlId: startCtrl.id,
-          riderId: reg.riderId,
-          bibNumber: reg.bibNumber,
-          deviceTimestampUtc: officialStartUtc,
-          serverReceivedUtc: new Date().toISOString(),
-          eventTimezone: event.timezone,
-          origin: 'online_panel',
-          fiscalName: actor.actorName,
-          deviceId: actor.deviceId,
-          evidenceType: 'qr_digital',
-          evidenceNote: `Largada oficial (${start.waveName})`,
-          anomalyFlags: [],
-        });
+      const { data: startRow, error: startErr } = await admin
+        .from('start_records')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          registration_id: reg.id,
+          rider_id: reg.rider_id,
+          wave_name: waveName || 'Pelotão Principal',
+          official_start_utc: officialStartUtc,
+          operator_user_id: ctx.userId,
+          operator_name: ctx.fullName,
+        })
+        .select('*')
+        .single();
+
+      if (startErr || !startRow) {
+        throw new HttpError(400, startErr?.message || 'Erro ao registrar largada.');
       }
-      saveStore(store);
-      res.status(201).json({ start });
+
+      const { data: startCtrl } = await admin
+        .from('controls')
+        .select('id')
+        .eq('event_id', ev.id)
+        .eq('control_type', 'largada')
+        .maybeSingle();
+
+      if (startCtrl) {
+        await admin.from('passage_records').upsert(
+          {
+            idempotency_key: `start-${reg.id}`,
+            organization_id: ev.organization_id,
+            event_id: ev.id,
+            control_id: startCtrl.id,
+            rider_id: reg.rider_id,
+            bib_number: reg.bib_number,
+            device_timestamp_utc: officialStartUtc,
+            server_received_utc: new Date().toISOString(),
+            event_timezone: ev.timezone,
+            origin: 'online_panel',
+            recorded_by_user_id: ctx.userId,
+            recorded_by_name: ctx.fullName,
+            device_id_label: ctx.deviceId,
+            evidence_type: 'qr_digital',
+            evidence_note: `Largada oficial (${startRow.wave_name})`,
+            anomaly_flags: [],
+          },
+          { onConflict: 'idempotency_key', ignoreDuplicates: true },
+        );
+      }
+
+      res.status(201).json({ start: startRow });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao registrar largada.' });
+      sendError(res, err, 'Erro ao registrar largada.');
     }
   });
 
-  function processSinglePassage(params: {
-    event: CyclingEvent;
+  async function processSinglePassageDb(params: {
+    ctx: AuthenticatedContext;
+    ev: Record<string, unknown>;
     controlId: string;
     riderId: string;
     idempotencyKey: string;
     deviceTimestampUtc: string;
     origin: PassageRecord['origin'];
-    fiscalName: string;
     deviceId: string;
     evidenceType: EvidenceRequirement;
     evidenceNote: string;
-  }): { status: 'created' | 'duplicate_idempotent' | 'conflict'; passage?: PassageRecord; message: string } {
-    const store = getStore();
-    const { event, controlId, riderId, idempotencyKey } = params;
+  }): Promise<{
+    status: 'created' | 'duplicate_idempotent' | 'conflict';
+    passageId?: string;
+    message: string;
+  }> {
+    const admin = getSupabaseAdmin();
+    const { ctx, ev, controlId, riderId, idempotencyKey } = params;
+    const orgId = String(ev.organization_id);
+    const eventId = String(ev.id);
 
-    // RF-023 / RNF-003: Idempotency check
-    const existingByKey = store.passages.find((p) => p.idempotencyKey === idempotencyKey);
+    const { data: existingByKey } = await admin
+      .from('passage_records')
+      .select('id')
+      .eq('idempotency_key', idempotencyKey)
+      .maybeSingle();
     if (existingByKey) {
       return {
         status: 'duplicate_idempotent',
-        passage: existingByKey,
+        passageId: String(existingByKey.id),
         message: 'Operação já sincronizada anteriormente (chave idempotente preservada sem duplicar).',
       };
     }
 
-    const control = store.controls.find((c) => c.id === controlId && c.eventId === event.id);
+    const { data: control } = await admin
+      .from('controls')
+      .select('*, control_windows(*)')
+      .eq('id', controlId)
+      .eq('event_id', eventId)
+      .maybeSingle();
     if (!control) {
       return { status: 'conflict', message: 'Ponto de controle não pertence ao evento.' };
     }
 
-    const reg = store.registrations.find(
-      (r) => r.eventId === event.id && r.riderId === riderId && r.status !== 'cancelled',
-    );
+    if (control.is_secret) {
+      const allowed = await canAccessSecretControl(ctx, orgId, eventId, controlId);
+      if (!allowed) {
+        throw new HttpError(403, 'RF-014: Acesso restrito ao controle secreto; fiscal não atribuído.');
+      }
+    }
+
+    const { data: reg } = await admin
+      .from('registrations')
+      .select('id, bib_number, status')
+      .eq('event_id', eventId)
+      .eq('rider_id', riderId)
+      .neq('status', 'cancelled')
+      .maybeSingle();
     if (!reg) {
       return { status: 'conflict', message: 'Ciclista não possui inscrição ativa neste evento.' };
     }
 
-    // Check if another device/team already logged the same rider at the same control (Section 15 Offline test!)
-    const existingSameRiderControl = store.passages.find(
-      (p) => p.eventId === event.id && p.controlId === controlId && p.riderId === riderId,
-    );
+    const { data: existingSame } = await admin
+      .from('passage_records')
+      .select('id')
+      .eq('event_id', eventId)
+      .eq('control_id', controlId)
+      .eq('rider_id', riderId)
+      .limit(1);
 
-    const anomalyFlags: string[] = [];
+    const win = Array.isArray(control.control_windows)
+      ? control.control_windows[0]
+      : control.control_windows;
+
     const ts = new Date(params.deviceTimestampUtc).getTime();
-    const openMs = new Date(control.openTimeUtc).getTime();
-    const closeMs = new Date(control.closeTimeUtc).getTime();
-    const nowMs = Date.now();
-
     if (Number.isNaN(ts)) {
       return { status: 'conflict', message: 'Timestamp do dispositivo inválido.' };
     }
-    if (ts < openMs) {
+
+    const anomalyFlags: string[] = [];
+    if (win?.open_time_utc && ts < new Date(String(win.open_time_utc)).getTime()) {
       anomalyFlags.push('PASSAGEM_ANTES_ABERTURA');
     }
-    if (ts > closeMs) {
+    if (win?.close_time_utc && ts > new Date(String(win.close_time_utc)).getTime()) {
       anomalyFlags.push('PASSAGEM_APOS_FECHAMENTO');
     }
-    if (Math.abs(nowMs - ts) > 36 * 3600_000 && params.origin === 'mobile_offline_sync') {
+    if (Math.abs(Date.now() - ts) > 36 * 3600_000 && params.origin === 'mobile_offline_sync') {
       anomalyFlags.push('RELOGIO_DISPOSITIVO_DIVERGENTE');
     }
-    if (existingSameRiderControl) {
+    if ((existingSame?.length ?? 0) > 0) {
       anomalyFlags.push('DUPLICIDADE_CONTROLE_MESMO_CICLISTA');
     }
 
-    // Append-only: never overwrite existing records (Section 7.2 / RN-015)
-    const passage: PassageRecord = {
-      id: uid('pas'),
-      idempotencyKey,
-      eventId: event.id,
-      tenantId: event.tenantId,
-      controlId,
-      riderId,
-      bibNumber: reg.bibNumber,
-      deviceTimestampUtc: new Date(ts).toISOString(),
-      serverReceivedUtc: new Date().toISOString(),
-      eventTimezone: event.timezone,
-      origin: params.origin,
-      fiscalName: params.fiscalName,
-      deviceId: params.deviceId,
-      evidenceType: params.evidenceType,
-      evidenceNote: params.evidenceNote || '',
-      anomalyFlags,
-    };
+    const { data: inserted, error: insErr } = await admin
+      .from('passage_records')
+      .insert({
+        idempotency_key: idempotencyKey,
+        organization_id: orgId,
+        event_id: eventId,
+        control_id: controlId,
+        rider_id: riderId,
+        bib_number: String(reg.bib_number),
+        device_timestamp_utc: new Date(ts).toISOString(),
+        server_received_utc: new Date().toISOString(),
+        event_timezone: String(ev.timezone),
+        origin: params.origin,
+        recorded_by_user_id: ctx.userId,
+        recorded_by_name: ctx.fullName,
+        device_id_label: params.deviceId,
+        evidence_type: params.evidenceType,
+        evidence_note: params.evidenceNote || '',
+        anomaly_flags: anomalyFlags,
+      })
+      .select('id')
+      .single();
 
-    store.passages.push(passage);
+    if (insErr || !inserted) {
+      return { status: 'conflict', message: insErr?.message || 'Conflito ao persistir passagem.' };
+    }
+
     return {
       status: 'created',
-      passage,
+      passageId: String(inserted.id),
       message:
         anomalyFlags.length > 0
           ? `Passagem registrada com sinalização para revisão (${anomalyFlags.join(', ')}).`
@@ -886,11 +2506,18 @@ async function startServer() {
   }
 
   // POST /api/events/:id/controls/:controlId/passages (RF-013, RN-014, RN-015)
-  app.post('/api/events/:id/controls/:controlId/passages', (req, res) => {
+  app.post('/api/events/:id/controls/:controlId/passages', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'operation.passage');
+
       const {
         riderId,
         idempotencyKey,
@@ -911,15 +2538,15 @@ async function startServer() {
         throw new HttpError(400, 'Chave de idempotência (UUID) obrigatória para registro de passagem.');
       }
 
-      const result = processSinglePassage({
-        event,
+      const result = await processSinglePassageDb({
+        ctx,
+        ev: ev as Record<string, unknown>,
         controlId: req.params.controlId,
         riderId,
         idempotencyKey,
         deviceTimestampUtc: deviceTimestampUtc || new Date().toISOString(),
         origin: origin || 'online_panel',
-        fiscalName: actor.actorName,
-        deviceId: actor.deviceId,
+        deviceId: ctx.deviceId,
         evidenceType: evidenceType || 'cartao_passaporte',
         evidenceNote: evidenceNote || '',
       });
@@ -928,20 +2555,25 @@ async function startServer() {
         throw new HttpError(409, result.message);
       }
 
-      saveStore(store);
       res.status(result.status === 'created' ? 201 : 200).json(result);
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao registrar passagem.' });
+      sendError(res, err, 'Erro ao registrar passagem.');
     }
   });
 
   // POST /api/events/:id/passages/sync-batch (RF-023 Offline Idempotent Sync)
-  app.post('/api/events/:id/passages/sync-batch', (req, res) => {
+  app.post('/api/events/:id/passages/sync-batch', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'operation.passage');
+
       const { items } = req.body as {
         items: Array<{
           idempotencyKey: string;
@@ -954,54 +2586,113 @@ async function startServer() {
           evidenceNote: string;
         }>;
       };
+      if (!Array.isArray(items) || items.length === 0) {
+        throw new HttpError(400, 'Lista de sincronização inválida ou vazia.');
+      }
 
-      if (!Array.isArray(items)) throw new HttpError(400, 'Lista de sincronização inválida.');
+      const deviceUuid = items[0].deviceId || ctx.deviceId;
+      const deviceDbId = await ensureActiveDevice(ctx, String(ev.organization_id), deviceUuid);
 
-      const outcomes = items.map((item) => {
-        const outcome = processSinglePassage({
-          event,
+      const { data: batchRow, error: batchErr } = await admin
+        .from('sync_batches')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          device_id: deviceDbId,
+          idempotency_key: `batch-${crypto.randomUUID()}`,
+          submitted_by_user_id: ctx.userId,
+          item_count: items.length,
+          batch_status: 'received',
+        })
+        .select('id')
+        .single();
+
+      if (batchErr || !batchRow) {
+        throw new HttpError(500, `Falha ao abrir lote de sincronização: ${batchErr?.message || ''}`);
+      }
+
+      const outcomes = [];
+      let hasConflicts = false;
+
+      for (const item of items) {
+        const outcome = await processSinglePassageDb({
+          ctx,
+          ev: ev as Record<string, unknown>,
           controlId: item.controlId,
           riderId: item.riderId,
           idempotencyKey: item.idempotencyKey,
           deviceTimestampUtc: item.deviceTimestampUtc,
           origin: 'mobile_offline_sync',
-          fiscalName: item.fiscalName || actor.actorName,
-          deviceId: item.deviceId || actor.deviceId,
+          deviceId: item.deviceId || ctx.deviceId,
           evidenceType: item.evidenceType,
           evidenceNote: item.evidenceNote,
         });
-        return {
+
+        if (outcome.status === 'conflict') hasConflicts = true;
+
+        const resolutionStatus =
+          outcome.status === 'created'
+            ? 'applied'
+            : outcome.status === 'duplicate_idempotent'
+              ? 'duplicate_idempotent'
+              : 'conflict_needs_review';
+
+        await admin.from('sync_items').upsert(
+          {
+            organization_id: ev.organization_id,
+            event_id: ev.id,
+            batch_id: batchRow.id,
+            idempotency_key: item.idempotencyKey,
+            operation_type: 'passage',
+            device_timestamp_utc: item.deviceTimestampUtc,
+            resolution_status: resolutionStatus,
+            conflict_reason: outcome.status === 'conflict' ? outcome.message : null,
+            resulting_passage_id: outcome.passageId || null,
+            payload_snapshot: item,
+          },
+          { onConflict: 'organization_id,idempotency_key', ignoreDuplicates: true },
+        );
+
+        outcomes.push({
           idempotencyKey: item.idempotencyKey,
           ...outcome,
-        };
-      });
+        });
+      }
 
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      await admin
+        .from('sync_batches')
+        .update({ batch_status: hasConflicts ? 'processed_with_conflicts' : 'processed' })
+        .eq('id', batchRow.id);
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'OFFLINE_BATCH_SYNCED',
-        entityType: 'event',
-        entityId: event.id,
-        deviceId: actor.deviceId,
+        entityType: 'sync_batch',
+        entityId: String(batchRow.id),
         reason: `Sincronização em lote de ${items.length} registro(s) offline`,
         afterSummary: outcomes.map((o) => `${o.idempotencyKey.slice(0, 8)}:${o.status}`).join(', '),
       });
 
-      saveStore(store);
       res.json({ outcomes });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao sincronizar lote offline.' });
+      sendError(res, err, 'Erro ao sincronizar lote offline.');
     }
   });
 
   // POST /api/events/:id/incidents (RF-016)
-  app.post('/api/events/:id/incidents', (req, res) => {
+  app.post('/api/events/:id/incidents', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'operation.passage');
+
       const { riderId, controlId, severity, description, evidenceNote } = req.body as {
         riderId: string;
         controlId?: string;
@@ -1009,142 +2700,220 @@ async function startServer() {
         description: string;
         evidenceNote?: string;
       };
-
       if (!description) throw new HttpError(400, 'Descrição da ocorrência é obrigatória.');
 
-      const incident = {
-        id: uid('inc'),
-        eventId: event.id,
-        tenantId: event.tenantId,
-        riderId,
-        controlId,
-        severity: severity || 'observacao',
-        description: description.trim(),
-        evidenceNote: evidenceNote?.trim() || '',
-        recordedBy: actor.actorName,
-        recordedAtUtc: new Date().toISOString(),
-      };
-      store.incidents.unshift(incident);
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      const { data: incident, error: incErr } = await admin
+        .from('incidents')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          rider_id: riderId,
+          control_id: controlId || null,
+          severity: severity || 'observacao',
+          description: description.trim(),
+          evidence_note: evidenceNote?.trim() || '',
+          recorded_by_user_id: ctx.userId,
+          recorded_by_name: ctx.fullName,
+        })
+        .select('*')
+        .single();
+
+      if (incErr || !incident) {
+        throw new HttpError(400, incErr?.message || 'Erro ao registrar ocorrência.');
+      }
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'INCIDENT_RECORDED',
         entityType: 'incident',
-        entityId: incident.id,
-        deviceId: actor.deviceId,
+        entityId: String(incident.id),
         reason: description.trim(),
       });
-      saveStore(store);
+
       res.status(201).json({ incident });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao registrar ocorrência.' });
+      sendError(res, err, 'Erro ao registrar ocorrência.');
     }
   });
 
   // POST /api/events/:id/abandonments (RF-015)
-  app.post('/api/events/:id/abandonments', (req, res) => {
+  app.post('/api/events/:id/abandonments', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'operation.passage');
+
       const { riderId, locationLabel, reason } = req.body as {
         riderId: string;
         locationLabel: string;
         reason: string;
       };
-
-      if (!riderId || !reason) throw new HttpError(400, 'Ciclista e motivo do abandono são obrigatórios.');
-
-      const abandonment = {
-        id: uid('abn'),
-        eventId: event.id,
-        tenantId: event.tenantId,
-        riderId,
-        locationLabel: locationLabel?.trim() || 'Em rota',
-        reason: reason.trim(),
-        recordedBy: actor.actorName,
-        recordedAtUtc: new Date().toISOString(),
-      };
-      store.abandonments.unshift(abandonment);
-
-      // Update result if exists
-      const resRow = store.results.find((r) => r.eventId === event.id && r.riderId === riderId);
-      if (resRow) {
-        resRow.internalStatus = 'dnf';
+      if (!riderId || !reason) {
+        throw new HttpError(400, 'Ciclista e motivo do abandono são obrigatórios.');
       }
 
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      const { data: abandonment, error: abnErr } = await admin
+        .from('abandonments')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          rider_id: riderId,
+          location_label: locationLabel?.trim() || 'Em rota',
+          reason: reason.trim(),
+          recorded_by_user_id: ctx.userId,
+          recorded_by_name: ctx.fullName,
+        })
+        .select('*')
+        .single();
+
+      if (abnErr || !abandonment) {
+        throw new HttpError(400, abnErr?.message || 'Erro ao registrar abandono.');
+      }
+
+      const { data: currentResult } = await admin
+        .from('result_versions')
+        .select('*')
+        .eq('event_id', ev.id)
+        .eq('rider_id', riderId)
+        .eq('is_current', true)
+        .maybeSingle();
+
+      if (currentResult) {
+        await admin
+          .from('result_versions')
+          .update({ is_current: false })
+          .eq('id', currentResult.id);
+
+        await admin.from('result_versions').insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          rider_id: riderId,
+          registration_id: currentResult.registration_id,
+          version_number: Number(currentResult.version_number) + 1,
+          rule_version_id: currentResult.rule_version_id,
+          result_stage: 'validated_by_organizer',
+          operational_outcome: 'dnf',
+          start_time_utc: currentResult.start_time_utc,
+          finish_time_utc: null,
+          elapsed_minutes: null,
+          max_allowed_minutes: currentResult.max_allowed_minutes,
+          controls_passed_count: currentResult.controls_passed_count,
+          total_required_controls: currentResult.total_required_controls,
+          missing_control_names: currentResult.missing_control_names,
+          anomalies: currentResult.anomalies,
+          is_current: true,
+        });
+      }
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'ABANDONMENT_RECORDED',
         entityType: 'abandonment',
-        entityId: abandonment.id,
-        deviceId: actor.deviceId,
+        entityId: String(abandonment.id),
         reason: reason.trim(),
       });
-      saveStore(store);
+
       res.status(201).json({ abandonment });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao registrar abandono.' });
+      sendError(res, err, 'Erro ao registrar abandono.');
     }
   });
 
   // POST /api/events/:id/results/recalculate (RF-018, RN-006)
-  app.post('/api/events/:id/results/recalculate', (req, res) => {
+  app.post('/api/events/:id/results/recalculate', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'result.review');
 
-      const rule = store.ruleVersions.find((r) => r.id === event.ruleVersionId);
+      const [rules, controlsRes, regsRes, passagesRes, startsRes, abnsRes, existingResultsRes] =
+        await Promise.all([
+          loadRuleVersions(),
+          admin
+            .from('controls')
+            .select('*')
+            .eq('event_id', ev.id)
+            .order('order_index', { ascending: true }),
+          admin
+            .from('registrations')
+            .select('*')
+            .eq('event_id', ev.id)
+            .neq('status', 'cancelled')
+            .neq('status', 'waitlist'),
+          admin.from('passage_records').select('*').eq('event_id', ev.id),
+          admin.from('start_records').select('*').eq('event_id', ev.id),
+          admin.from('abandonments').select('*').eq('event_id', ev.id),
+          admin
+            .from('result_versions')
+            .select('*')
+            .eq('event_id', ev.id)
+            .order('version_number', { ascending: false }),
+        ]);
+
+      const rule = rules.find((r) => r.id === String(ev.rule_version_id));
       const maxAllowedMinutes =
-        event.context === 'brm'
-          ? getBrmMaxMinutes(event.nominalDistanceKm, rule)
-          : Math.max(360, Math.round((event.nominalDistanceKm / 12) * 60));
+        ev.context === 'brm'
+          ? getBrmMaxMinutes(Number(ev.nominal_distance_km), rule)
+          : Math.max(360, Math.round((Number(ev.nominal_distance_km) / 12) * 60));
 
-      const eventControls = store.controls
-        .filter((c) => c.eventId === event.id)
-        .sort((a, b) => a.orderIndex - b.orderIndex);
-      const finishControl = eventControls.find((c) => c.type === 'chegada');
+      const eventControls = controlsRes.data || [];
+      const finishControl = eventControls.find((c) => c.control_type === 'chegada');
+      const allPassages = passagesRes.data || [];
+      const allStarts = startsRes.data || [];
+      const allAbns = abnsRes.data || [];
+      const allExisting = existingResultsRes.data || [];
 
-      const eventRegs = store.registrations.filter(
-        (r) => r.eventId === event.id && r.status !== 'cancelled' && r.status !== 'waitlist',
-      );
+      const createdOrKept: Array<Record<string, unknown>> = [];
 
-      const recalculated: ResultCalculation[] = eventRegs.map((reg) => {
-        const rider = store.riders.find((rd) => rd.id === reg.riderId);
-        const existingRes = store.results.find(
-          (r) => r.eventId === event.id && r.riderId === reg.riderId,
-        );
+      for (const reg of regsRes.data || []) {
+        const riderVersions = allExisting.filter((rv) => rv.rider_id === reg.rider_id);
+        const currentRv = riderVersions.find((rv) => rv.is_current === true) ?? riderVersions[0];
+        const nextVersionNumber = (riderVersions[0]?.version_number ?? 0) + 1;
 
-        const riderPassages = store.passages.filter(
-          (p) => p.eventId === event.id && p.riderId === reg.riderId,
-        );
-        const startRec = store.starts.find(
-          (s) => s.eventId === event.id && s.registrationId === reg.id,
-        );
-        const abandonment = store.abandonments.find(
-          (a) => a.eventId === event.id && a.riderId === reg.riderId,
-        );
+        const riderPassages = allPassages.filter((p) => p.rider_id === reg.rider_id);
+        const startRec = allStarts.find((s) => s.registration_id === reg.id);
+        const abandonment = allAbns.find((a) => a.rider_id === reg.rider_id);
 
-        const passedControlIds = new Set(riderPassages.map((p) => p.controlId));
+        const passedControlIds = new Set(riderPassages.map((p) => String(p.control_id)));
         const missingControlNames = eventControls
-          .filter((c) => !passedControlIds.has(c.id))
-          .map((c) => c.name);
+          .filter((c) => !passedControlIds.has(String(c.id)))
+          .map((c) => String(c.name));
 
-        const anomalies = Array.from(new Set(riderPassages.flatMap((p) => p.anomalyFlags)));
+        const anomalies = Array.from(
+          new Set(
+            riderPassages.flatMap((p) =>
+              Array.isArray(p.anomaly_flags) ? p.anomaly_flags.map(String) : [],
+            ),
+          ),
+        );
+
         const finishPassage = finishControl
           ? riderPassages
-              .filter((p) => p.controlId === finishControl.id)
-              .sort((a, b) => a.deviceTimestampUtc.localeCompare(b.deviceTimestampUtc))[0]
+              .filter((p) => p.control_id === finishControl.id)
+              .sort((a, b) =>
+                String(a.device_timestamp_utc).localeCompare(String(b.device_timestamp_utc)),
+              )[0]
           : undefined;
 
-        const startTimeUtc = startRec?.officialStartUtc ?? null;
-        const finishTimeUtc = finishPassage?.deviceTimestampUtc ?? null;
+        const startTimeUtc = startRec?.official_start_utc ? String(startRec.official_start_utc) : null;
+        const finishTimeUtc = finishPassage?.device_timestamp_utc
+          ? String(finishPassage.device_timestamp_utc)
+          : null;
+
         let elapsedMinutes: number | null = null;
         if (startTimeUtc && finishTimeUtc) {
           elapsedMinutes = Math.max(
@@ -1156,123 +2925,178 @@ async function startServer() {
           }
         }
 
-        let internalStatus: InternalResultStatus = existingRes?.internalStatus ?? 'pending';
+        let resultStage: 'preliminary_operational' | 'validated_by_organizer' | 'rectified_by_organizer' =
+          'preliminary_operational';
+        let operationalOutcome: 'pending' | 'finished' | 'dnf' | 'dsq' = 'pending';
+
         if (abandonment) {
-          internalStatus = 'dnf';
-        } else if (existingRes?.internalStatus === 'approved_by_organizer' || existingRes?.internalStatus === 'rectified' || existingRes?.internalStatus === 'dsq') {
-          internalStatus = existingRes.internalStatus;
-        } else {
-          internalStatus = 'pending';
+          resultStage = 'validated_by_organizer';
+          operationalOutcome = 'dnf';
+        } else if (
+          currentRv &&
+          (currentRv.result_stage === 'validated_by_organizer' ||
+            currentRv.result_stage === 'rectified_by_organizer')
+        ) {
+          resultStage = currentRv.result_stage;
+          operationalOutcome = currentRv.operational_outcome;
         }
 
-        return {
-          id: existingRes?.id ?? uid('res'),
-          eventId: event.id,
-          tenantId: event.tenantId,
-          riderId: reg.riderId,
-          bibNumber: reg.bibNumber,
-          riderName: rider?.fullName ?? 'Ciclista',
-          category: reg.category,
-          startTimeUtc,
-          finishTimeUtc,
-          elapsedMinutes,
-          maxAllowedMinutes,
-          controlsPassedCount: passedControlIds.size,
-          totalRequiredControlsCount: eventControls.length,
-          missingControlNames,
-          anomalies,
-          internalStatus,
-          homologationStatus:
-            event.context === 'amateur'
-              ? 'not_applicable'
-              : existingRes?.homologationStatus ?? 'not_submitted',
-          officialHomologationNumber: existingRes?.officialHomologationNumber ?? null,
-          homologationSourceEntity: existingRes?.homologationSourceEntity ?? null,
-          homologationConfirmedAt: existingRes?.homologationConfirmedAt ?? null,
-          lastCalculatedUtc: new Date().toISOString(),
-        };
-      });
+        if (currentRv) {
+          await admin.from('result_versions').update({ is_current: false }).eq('id', currentRv.id);
+        }
 
-      store.results = [
-        ...store.results.filter((r) => r.eventId !== event.id),
-        ...recalculated,
-      ];
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+        const { data: insertedRv, error: rvErr } = await admin
+          .from('result_versions')
+          .insert({
+            organization_id: ev.organization_id,
+            event_id: ev.id,
+            rider_id: reg.rider_id,
+            registration_id: reg.id,
+            version_number: nextVersionNumber,
+            rule_version_id: ev.rule_version_id,
+            result_stage: resultStage,
+            operational_outcome: operationalOutcome,
+            start_time_utc: startTimeUtc,
+            finish_time_utc: finishTimeUtc,
+            elapsed_minutes: elapsedMinutes,
+            max_allowed_minutes: maxAllowedMinutes,
+            controls_passed_count: passedControlIds.size,
+            total_required_controls: eventControls.length,
+            missing_control_names: missingControlNames,
+            anomalies,
+            is_current: true,
+          })
+          .select('*')
+          .single();
+
+        if (rvErr) throw new HttpError(400, rvErr.message);
+        if (insertedRv) createdOrKept.push(insertedRv);
+      }
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'RESULTS_RECALCULATED',
         entityType: 'event',
-        entityId: event.id,
-        deviceId: actor.deviceId,
+        entityId: String(ev.id),
         reason: 'Recálculo preliminar de tempos e conferência de controles',
-        afterSummary: `${recalculated.length} resultado(s) atualizado(s)`,
+        afterSummary: `${createdOrKept.length} resultado(s) atualizado(s)`,
       });
-      saveStore(store);
 
-      res.json({ results: recalculated });
+      res.json({ results: createdOrKept });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao recalcular resultados.' });
+      sendError(res, err, 'Erro ao recalcular resultados.');
     }
   });
 
   // POST /api/events/:id/results/:riderId/review (RF-019, RN-008, RN-015)
-  app.post('/api/events/:id/results/:riderId/review', (req, res) => {
+  app.post('/api/events/:id/results/:riderId/review', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'result.review');
+
       const { newStatus, justification, rectifiedFinishUtc } = req.body as {
         newStatus: InternalResultStatus;
         justification: string;
         rectifiedFinishUtc?: string;
       };
-
       if (!justification || justification.trim().length < 5) {
         throw new HttpError(400, 'RN-008: Toda revisão ou retificação exige justificativa auditada.');
       }
 
-      const resRow = store.results.find(
-        (r) => r.eventId === event.id && r.riderId === req.params.riderId,
-      );
-      if (!resRow) throw new HttpError(404, 'Resultado não encontrado para este ciclista.');
+      const { data: currentRv } = await admin
+        .from('result_versions')
+        .select('*')
+        .eq('event_id', ev.id)
+        .eq('rider_id', req.params.riderId)
+        .eq('is_current', true)
+        .maybeSingle();
 
-      const previousStatus = resRow.internalStatus;
-      resRow.internalStatus = newStatus;
+      if (!currentRv) {
+        throw new HttpError(404, 'Resultado não encontrado para este ciclista.');
+      }
 
-      // RN-015: Never delete original passage; if rectifiedFinishUtc is provided, append a new rectification passage!
+      const { data: reg } = await admin
+        .from('registrations')
+        .select('bib_number')
+        .eq('id', currentRv.registration_id)
+        .single();
+
+      let finishTimeUtc = currentRv.finish_time_utc ? String(currentRv.finish_time_utc) : null;
+      let elapsedMinutes = currentRv.elapsed_minutes != null ? Number(currentRv.elapsed_minutes) : null;
+
+      // RN-015: Never delete or mutate original passage; append new rectification passage + passage_corrections
       if (rectifiedFinishUtc) {
-        const finishCtrl = store.controls.find((c) => c.eventId === event.id && c.type === 'chegada');
+        const { data: finishCtrl } = await admin
+          .from('controls')
+          .select('id')
+          .eq('event_id', ev.id)
+          .eq('control_type', 'chegada')
+          .maybeSingle();
+
         if (finishCtrl) {
-          const prevFinish = store.passages.find(
-            (p) => p.eventId === event.id && p.riderId === resRow.riderId && p.controlId === finishCtrl.id,
-          );
-          store.passages.push({
-            id: uid('pas'),
-            idempotencyKey: uid('rect'),
-            eventId: event.id,
-            tenantId: event.tenantId,
-            controlId: finishCtrl.id,
-            riderId: resRow.riderId,
-            bibNumber: resRow.bibNumber,
-            deviceTimestampUtc: rectifiedFinishUtc,
-            serverReceivedUtc: new Date().toISOString(),
-            eventTimezone: event.timezone,
-            origin: 'manual_rectification',
-            fiscalName: actor.actorName,
-            deviceId: actor.deviceId,
-            evidenceType: 'cartao_passaporte',
-            evidenceNote: `Retificação auditada: ${justification.trim()}`,
-            anomalyFlags: [],
-            supersedesPassageId: prevFinish?.id,
-          });
-          resRow.finishTimeUtc = rectifiedFinishUtc;
-          if (resRow.startTimeUtc) {
-            resRow.elapsedMinutes = Math.max(
+          const { data: prevFinish } = await admin
+            .from('passage_records')
+            .select('id')
+            .eq('event_id', ev.id)
+            .eq('rider_id', req.params.riderId)
+            .eq('control_id', finishCtrl.id)
+            .order('server_received_utc', { ascending: true })
+            .limit(1)
+            .maybeSingle();
+
+          const { data: rectPassage } = await admin
+            .from('passage_records')
+            .insert({
+              idempotency_key: `rect-${crypto.randomUUID()}`,
+              organization_id: ev.organization_id,
+              event_id: ev.id,
+              control_id: finishCtrl.id,
+              rider_id: req.params.riderId,
+              bib_number: String(reg?.bib_number || '—'),
+              device_timestamp_utc: rectifiedFinishUtc,
+              server_received_utc: new Date().toISOString(),
+              event_timezone: ev.timezone,
+              origin: 'manual_rectification',
+              recorded_by_user_id: ctx.userId,
+              recorded_by_name: ctx.fullName,
+              device_id_label: ctx.deviceId,
+              evidence_type: 'cartao_passaporte',
+              evidence_note: `Retificação auditada: ${justification.trim()}`,
+              anomaly_flags: [],
+            })
+            .select('id')
+            .single();
+
+          if (prevFinish && rectPassage) {
+            await admin.from('passage_corrections').insert({
+              organization_id: ev.organization_id,
+              event_id: ev.id,
+              original_passage_id: prevFinish.id,
+              corrected_passage_id: rectPassage.id,
+              correction_type: 'timestamp_rectification',
+              corrected_timestamp_utc: rectifiedFinishUtc,
+              justification: justification.trim(),
+              corrected_by_user_id: ctx.userId,
+              corrected_by_name: ctx.fullName,
+              device_id_label: ctx.deviceId,
+            });
+          }
+
+          finishTimeUtc = rectifiedFinishUtc;
+          if (currentRv.start_time_utc) {
+            elapsedMinutes = Math.max(
               1,
               Math.round(
-                (new Date(rectifiedFinishUtc).getTime() - new Date(resRow.startTimeUtc).getTime()) /
+                (new Date(rectifiedFinishUtc).getTime() -
+                  new Date(String(currentRv.start_time_utc)).getTime()) /
                   60_000,
               ),
             );
@@ -1280,58 +3104,109 @@ async function startServer() {
         }
       }
 
-      const revision = {
-        id: uid('rev'),
-        eventId: event.id,
-        riderId: resRow.riderId,
-        previousStatus,
-        newStatus,
-        justification: justification.trim(),
-        revisedBy: actor.actorName,
-        revisedAtUtc: new Date().toISOString(),
-      };
-      store.resultRevisions.unshift(revision);
+      const mappedNext = mapInternalStatusToStageOutcome(newStatus);
+      const nextStage =
+        mappedNext.stage === 'preliminary_operational'
+          ? 'validated_by_organizer'
+          : mappedNext.stage;
+      const nextOutcome = mappedNext.outcome === 'pending' ? 'finished' : mappedNext.outcome;
 
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      await admin.from('result_versions').update({ is_current: false }).eq('id', currentRv.id);
+
+      const { data: newRv, error: rvErr } = await admin
+        .from('result_versions')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          rider_id: currentRv.rider_id,
+          registration_id: currentRv.registration_id,
+          version_number: Number(currentRv.version_number) + 1,
+          rule_version_id: currentRv.rule_version_id,
+          result_stage: nextStage,
+          operational_outcome: nextOutcome,
+          start_time_utc: currentRv.start_time_utc,
+          finish_time_utc: finishTimeUtc,
+          elapsed_minutes: elapsedMinutes,
+          max_allowed_minutes: currentRv.max_allowed_minutes,
+          controls_passed_count: currentRv.controls_passed_count,
+          total_required_controls: currentRv.total_required_controls,
+          missing_control_names: currentRv.missing_control_names,
+          anomalies: currentRv.anomalies,
+          is_current: true,
+        })
+        .select('*')
+        .single();
+
+      if (rvErr || !newRv) {
+        throw new HttpError(400, rvErr?.message || 'Falha ao publicar revisão de resultado.');
+      }
+
+      const { data: reviewRow, error: revErr } = await admin
+        .from('result_reviews')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          rider_id: currentRv.rider_id,
+          result_version_id: newRv.id,
+          reviewer_membership_id:
+            ctx.memberships.find((m) => m.organizationId === String(ev.organization_id))
+              ?.membershipId || null,
+          previous_stage: currentRv.result_stage,
+          new_stage: nextStage,
+          previous_outcome: currentRv.operational_outcome,
+          new_outcome: nextOutcome,
+          justification: justification.trim(),
+          reviewed_by_user_id: ctx.userId,
+          reviewed_by_name: ctx.fullName,
+        })
+        .select('*')
+        .single();
+
+      if (revErr) throw new HttpError(400, revErr.message);
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'RESULT_REVIEWED',
-        entityType: 'result_calculation',
-        entityId: resRow.id,
-        deviceId: actor.deviceId,
+        entityType: 'result_version',
+        entityId: String(newRv.id),
         reason: justification.trim(),
-        beforeSummary: `status=${previousStatus}`,
-        afterSummary: `status=${newStatus}`,
+        beforeSummary: `stage=${currentRv.result_stage}, outcome=${currentRv.operational_outcome}`,
+        afterSummary: `stage=${nextStage}, outcome=${nextOutcome}`,
       });
-      saveStore(store);
 
-      res.json({ result: resRow, revision });
+      res.json({ result: newRv, revision: reviewRow });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao revisar resultado.' });
+      sendError(res, err, 'Erro ao revisar resultado.');
     }
   });
 
   // POST /api/events/:id/homologation/export (RF-020, RN-002, RN-009)
-  app.post('/api/events/:id/homologation/export', (req, res) => {
+  app.post('/api/events/:id/homologation/export', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*, event_authorizations(*), organizations:organization_id(acp_code)')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'homologation.export');
 
-      // RN-009: Amateur events never generate BRM homologation
-      if (event.context !== 'brm') {
+      if (ev.context !== 'brm') {
         throw new HttpError(400, 'RN-009: Provas amadoras não geram planilha de homologação BRM.');
       }
 
-      const tenant = store.tenants.find((t) => t.id === event.tenantId);
-      const approved = store.results.filter(
-        (r) =>
-          r.eventId === event.id &&
-          (r.internalStatus === 'approved_by_organizer' || r.internalStatus === 'rectified'),
-      );
+      const { data: validatedResults } = await admin
+        .from('result_versions')
+        .select('*, riders:rider_id(full_name, birth_date), registrations:registration_id(bib_number)')
+        .eq('event_id', ev.id)
+        .eq('is_current', true)
+        .in('result_stage', ['validated_by_organizer', 'rectified_by_organizer'])
+        .eq('operational_outcome', 'finished');
 
+      const approved = validatedResults || [];
       if (approved.length === 0) {
         throw new HttpError(
           400,
@@ -1339,80 +3214,146 @@ async function startServer() {
         );
       }
 
+      const { data: confs } = await admin
+        .from('homologation_confirmations')
+        .select('rider_id, official_homologation_number')
+        .eq('event_id', ev.id);
+      const confMap = new Map(
+        (confs || []).map((c) => [String(c.rider_id), String(c.official_homologation_number)]),
+      );
+
+      const authRow = Array.isArray(ev.event_authorizations)
+        ? ev.event_authorizations[0]
+        : ev.event_authorizations;
+      const orgRow = Array.isArray(ev.organizations) ? ev.organizations[0] : ev.organizations;
+
       const lines = [
         'ACP_CLUB;EVENT_REF;MODALITY;EVENT_DATE;BIB;RIDER_NAME;BIRTH_DATE;ELAPSED_TIME;INTERNAL_STATUS;OFFICIAL_HOMOLOGATION_NUMBER',
         ...approved.map((r) => {
-          const rider = store.riders.find((rd) => rd.id === r.riderId);
+          const rider = Array.isArray(r.riders) ? r.riders[0] : r.riders;
+          const reg = Array.isArray(r.registrations) ? r.registrations[0] : r.registrations;
+          const internalStatus = mapStageOutcomeToInternalStatus(
+            String(r.result_stage),
+            String(r.operational_outcome),
+          );
           return [
-            tenant?.acpCode || 'SEM_ACP',
-            event.sanctionReference,
-            event.modality,
-            event.dateLocal,
-            r.bibNumber,
-            r.riderName,
-            rider?.birthDate || '',
-            formatMinutesToDuration(r.elapsedMinutes),
-            r.internalStatus,
-            r.officialHomologationNumber || 'PENDENTE_ENTIDADE',
+            orgRow?.acp_code || 'SEM_ACP',
+            authRow?.external_reference_code || ev.id,
+            ev.modality,
+            ev.date_local,
+            reg?.bib_number || '—',
+            rider?.full_name || 'Ciclista',
+            rider?.birth_date || '',
+            formatMinutesToDuration(r.elapsed_minutes != null ? Number(r.elapsed_minutes) : null),
+            internalStatus,
+            confMap.get(String(r.rider_id)) || 'PENDENTE_ENTIDADE',
           ].join(';');
         }),
       ];
 
-      // RN-002 & RN-007: Mark as 'submitted' only, NEVER invent ACP numbers!
-      for (const r of approved) {
-        if (r.homologationStatus === 'not_submitted') {
-          r.homologationStatus = 'submitted';
-        }
+      const csvPayload = lines.join('\n');
+      const checksum = sha256Hex(csvPayload);
+      const fileName = `homologacao_${ev.id}_${Date.now()}.csv`;
+      const objectPath = `${ev.organization_id}/${ev.id}/${fileName}`;
+      const csvBuffer = Buffer.from(csvPayload, 'utf8');
+
+      const { error: uploadErr } = await admin.storage
+        .from('homologation-exports')
+        .upload(objectPath, csvBuffer, { contentType: 'text/csv', upsert: false });
+      if (uploadErr) {
+        throw new HttpError(500, `Falha ao gravar arquivo CSV no Storage: ${uploadErr.message}`);
       }
 
-      const submission = {
-        id: uid('hom'),
-        eventId: event.id,
-        tenantId: event.tenantId,
-        ruleVersionId: event.ruleVersionId,
-        layoutVersion: 'ACP-RB-CSV-2027',
-        exportedBy: actor.actorName,
-        exportedAtUtc: new Date().toISOString(),
-        riderCount: approved.length,
-        status: 'submitted' as const,
-        externalReferenceCode: null,
-        notes: 'Arquivo gerado para submissão à Randonneurs Brasil / ACP. Aguardando retorno oficial.',
-        csvPayload: lines.join('\n'),
-      };
+      const { data: fileRow, error: fileErr } = await admin
+        .from('files')
+        .insert({
+          organization_id: ev.organization_id,
+          file_category: 'homologation_export',
+          storage_bucket: 'homologation-exports',
+          storage_object_path: objectPath,
+          original_file_name: fileName,
+          mime_type: 'text/csv',
+          byte_size: csvBuffer.byteLength,
+          sha256_checksum: checksum,
+          uploaded_by_user_id: ctx.userId,
+        })
+        .select('id')
+        .single();
+      if (fileErr || !fileRow) {
+        throw new HttpError(500, fileErr?.message || 'Erro ao registrar arquivo de homologação.');
+      }
 
-      store.homologations.unshift({ ...submission, status: 'exported' });
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      csvPayloadCache.set(`${fileRow.id}:${checksum}`, csvPayload);
+
+      const { data: subRow, error: subErr } = await admin
+        .from('homologation_submissions')
+        .insert({
+          organization_id: ev.organization_id,
+          event_id: ev.id,
+          rule_version_id: ev.rule_version_id,
+          layout_version: 'ACP-RB-CSV-2027',
+          export_file_id: fileRow.id,
+          rider_count: approved.length,
+          submission_status: 'exported',
+          notes: 'Arquivo gerado para submissão à Randonneurs Brasil / ACP. Aguardando retorno oficial.',
+          exported_by_user_id: ctx.userId,
+          exported_by_name: ctx.fullName,
+        })
+        .select('*')
+        .single();
+      if (subErr || !subRow) {
+        throw new HttpError(400, subErr?.message || 'Erro ao criar lote de submissão.');
+      }
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'HOMOLOGATION_EXPORTED',
         entityType: 'homologation_submission',
-        entityId: submission.id,
-        deviceId: actor.deviceId,
+        entityId: String(subRow.id),
         reason: `Exportação oficial para ${approved.length} ciclista(s) sem declaração automática de homologação`,
       });
-      saveStore(store);
 
-      res.status(201).json({ submission: { ...submission, status: 'exported' } });
+      res.status(201).json({
+        submission: {
+          id: String(subRow.id),
+          eventId: String(subRow.event_id),
+          tenantId: String(subRow.organization_id),
+          ruleVersionId: String(subRow.rule_version_id),
+          layoutVersion: String(subRow.layout_version),
+          exportedBy: String(subRow.exported_by_name),
+          exportedAtUtc: String(subRow.exported_at_utc),
+          riderCount: Number(subRow.rider_count),
+          status: subRow.submission_status,
+          externalReferenceCode: null,
+          notes: String(subRow.notes),
+          csvPayload,
+        },
+      });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao gerar arquivo de homologação.' });
+      sendError(res, err, 'Erro ao gerar arquivo de homologação.');
     }
   });
 
-  // POST /api/events/:id/homologation/confirm (RN-007: Only verifiable external confirmation marks homologated)
-  app.post('/api/events/:id/homologation/confirm', (req, res) => {
+  // POST /api/events/:id/homologation/confirm (RN-007)
+  app.post('/api/events/:id/homologation/confirm', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const event = assertEventTenantAccess(req.params.id, actor.tenantId, actor.actorRole);
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: ev, error: evErr } = await admin
+        .from('events')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
+      assertOrgPermission(ctx, String(ev.organization_id), 'homologation.confirm');
+
       const { submissionId, externalReferenceCode, numberPrefix, sourceEntity } = req.body as {
         submissionId: string;
         externalReferenceCode: string;
         numberPrefix: string;
         sourceEntity?: string;
       };
-
       if (!externalReferenceCode || !numberPrefix) {
         throw new HttpError(
           400,
@@ -1420,51 +3361,103 @@ async function startServer() {
         );
       }
 
-      const submission = store.homologations.find((h) => h.id === submissionId && h.eventId === event.id);
-      if (!submission) throw new HttpError(404, 'Lote de submissão não encontrado.');
+      const { data: submission, error: subErr } = await admin
+        .from('homologation_submissions')
+        .select('*')
+        .eq('id', submissionId)
+        .eq('event_id', ev.id)
+        .single();
+      if (subErr || !submission) throw new HttpError(404, 'Lote de submissão não encontrado.');
 
-      submission.status = 'confirmed';
-      submission.externalReferenceCode = externalReferenceCode.trim();
-      submission.notes = `Confirmado externamente por ${sourceEntity || 'ACP / Randonneurs Brasil'}`;
+      const { data: eligibleResults } = await admin
+        .from('result_versions')
+        .select('*')
+        .eq('event_id', ev.id)
+        .eq('is_current', true)
+        .in('result_stage', ['validated_by_organizer', 'rectified_by_organizer'])
+        .eq('operational_outcome', 'finished');
 
-      const eligibleResults = store.results.filter(
-        (r) =>
-          r.eventId === event.id &&
-          (r.internalStatus === 'approved_by_organizer' || r.internalStatus === 'rectified'),
-      );
+      const eligible = eligibleResults || [];
+      if (eligible.length === 0) {
+        throw new HttpError(400, 'RN-007: Não há resultados validados elegíveis para confirmação.');
+      }
 
-      eligibleResults.forEach((r, idx) => {
-        r.homologationStatus = 'homologated';
-        r.officialHomologationNumber = `${numberPrefix.trim()}-${String(idx + 1).padStart(3, '0')}`;
-        r.homologationSourceEntity = sourceEntity || 'ACP / Randonneurs Brasil';
-        r.homologationConfirmedAt = new Date().toISOString();
-      });
+      const entityName = sourceEntity?.trim() || 'ACP / Randonneurs Brasil';
+      const nowIso = new Date().toISOString();
 
-      appendAudit({
-        tenantId: event.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      await admin
+        .from('homologation_submissions')
+        .update({
+          submission_status: 'confirmed',
+          external_reference_code: externalReferenceCode.trim(),
+          notes: `Confirmado externamente por ${entityName}`,
+        })
+        .eq('id', submission.id);
+
+      const confirmations = [];
+      for (let idx = 0; idx < eligible.length; idx++) {
+        const r = eligible[idx];
+        const { data: existingConf } = await admin
+          .from('homologation_confirmations')
+          .select('*')
+          .eq('event_id', ev.id)
+          .eq('rider_id', r.rider_id)
+          .maybeSingle();
+        if (existingConf) {
+          confirmations.push(existingConf);
+          continue;
+        }
+
+        const { data: confRow, error: confErr } = await admin
+          .from('homologation_confirmations')
+          .insert({
+            organization_id: ev.organization_id,
+            event_id: ev.id,
+            submission_id: submission.id,
+            rider_id: r.rider_id,
+            result_version_id: r.id,
+            confirmation_status: 'homologated',
+            official_homologation_number: `${numberPrefix.trim()}-${String(idx + 1).padStart(3, '0')}`,
+            issuing_entity: entityName,
+            external_protocol_ref: externalReferenceCode.trim(),
+            confirmed_at_utc: nowIso,
+            recorded_by_user_id: ctx.userId,
+          })
+          .select('*')
+          .single();
+
+        if (confErr) throw new HttpError(400, confErr.message);
+        if (confRow) confirmations.push(confRow);
+      }
+
+      await insertAuditLog({
+        organizationId: String(ev.organization_id),
+        ctx,
         action: 'HOMOLOGATION_CONFIRMED_EXTERNAL',
         entityType: 'homologation_submission',
-        entityId: submission.id,
-        deviceId: actor.deviceId,
+        entityId: String(submission.id),
         reason: `Confirmação externa ${externalReferenceCode}`,
-        afterSummary: `${eligibleResults.length} ciclista(s) homologado(s) oficialmente`,
+        afterSummary: `${confirmations.length} ciclista(s) homologado(s) oficialmente`,
       });
-      saveStore(store);
 
-      res.json({ submission, results: eligibleResults });
+      res.json({ submission, confirmations });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao confirmar homologação externa.' });
+      sendError(res, err, 'Erro ao confirmar homologação externa.');
     }
   });
 
   // POST /api/rules (US-07: Publish new rule version without altering historical events)
-  app.post('/api/rules', (req, res) => {
+  app.post('/api/rules', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
+      const ctx = await resolveAuthenticatedContext(req);
+      if (!ctx.isSaasAdmin) {
+        throw new HttpError(
+          403,
+          'Apenas administradores da plataforma SaaS podem publicar novas versões normativas.',
+        );
+      }
+      const admin = getSupabaseAdmin();
+
       const { authorityName, scope, versionLabel, effectiveFrom, sourceUrl, formulaNotes } =
         req.body as {
           authorityName: 'ACP' | 'Randonneurs Brasil' | 'Organização Local';
@@ -1479,56 +3472,121 @@ async function startServer() {
         throw new HttpError(400, 'Identificador da versão e data de vigência são obrigatórios.');
       }
 
-      const newRule = {
-        id: uid('rule'),
-        authorityName: authorityName || 'ACP',
-        scope: scope || 'BRM',
-        versionLabel: versionLabel.trim(),
-        language: 'pt-BR',
-        publishedAt: new Date().toISOString(),
-        effectiveFrom,
-        effectiveUntil: null,
-        sourceUrl: sourceUrl?.trim() || 'https://www.randonneursbrasil.org/regulamentos/',
-        validationState: 'reviewed' as const,
-        reviewedBy: actor.actorName,
-        reviewedAt: new Date().toISOString(),
-        parameters: {
-          distancesKm: [200, 300, 400, 600, 1000],
-          maxHoursByDistance: { '200': 13.5, '300': 20, '400': 27, '600': 40, '1000': 75 },
-          minAgeYears: 18,
-          startToleranceMinutes: 60,
-          formulaNotes: formulaNotes?.trim() || 'Nova versão normativa publicada sem alterar eventos passados.',
-        },
-      };
+      let { data: ruleSet } = await admin
+        .from('rule_sets')
+        .select('id')
+        .eq('authority_name', authorityName || 'ACP')
+        .eq('scope', scope || 'BRM')
+        .limit(1)
+        .maybeSingle();
 
-      store.ruleVersions.unshift(newRule);
-      appendAudit({
-        tenantId: actor.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      if (!ruleSet) {
+        const code = `${(authorityName || 'ACP').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}_${(scope || 'BRM').toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`;
+        const { data: createdSet, error: setErr } = await admin
+          .from('rule_sets')
+          .insert({
+            authority_name: authorityName || 'ACP',
+            scope: scope || 'BRM',
+            code,
+            name: `${authorityName || 'ACP'} · ${scope || 'BRM'}`,
+            description: `Conjunto normativo ${scope || 'BRM'} mantido por ${authorityName || 'ACP'}.`,
+          })
+          .select('id')
+          .single();
+        if (setErr || !createdSet) throw new HttpError(400, setErr?.message || 'Erro ao criar rule_set.');
+        ruleSet = createdSet;
+      }
+
+      const nowIso = new Date().toISOString();
+      const { data: rvRow, error: rvErr } = await admin
+        .from('rule_versions')
+        .insert({
+          rule_set_id: ruleSet.id,
+          version_label: versionLabel.trim(),
+          language: 'pt-BR',
+          published_at: nowIso,
+          effective_from: effectiveFrom,
+          effective_until: null,
+          source_document_url: sourceUrl?.trim() || 'https://www.randonneursbrasil.org/regulamentos/',
+          validation_state: 'reviewed',
+          reviewed_by_user_id: ctx.userId,
+          reviewed_by_name: ctx.fullName,
+          reviewed_at: nowIso,
+          formula_notes:
+            formulaNotes?.trim() || 'Nova versão normativa publicada sem alterar eventos passados.',
+        })
+        .select('*')
+        .single();
+
+      if (rvErr || !rvRow) {
+        throw new HttpError(400, rvErr?.message || 'Erro ao publicar versão de regra.');
+      }
+
+      await admin.from('rule_parameters').insert([
+        {
+          rule_version_id: rvRow.id,
+          param_key: 'distances_km',
+          param_category: 'distance',
+          json_value: [200, 300, 400, 600, 1000],
+          unit: 'km',
+        },
+        {
+          rule_version_id: rvRow.id,
+          param_key: 'max_hours_by_distance',
+          param_category: 'time_limit',
+          json_value: { '200': 13.5, '300': 20, '400': 27, '600': 40, '1000': 75 },
+          unit: 'h',
+        },
+        {
+          rule_version_id: rvRow.id,
+          param_key: 'min_age_years',
+          param_category: 'eligibility',
+          numeric_value: 18,
+          unit: 'years',
+        },
+        {
+          rule_version_id: rvRow.id,
+          param_key: 'start_tolerance_minutes',
+          param_category: 'deadline',
+          numeric_value: 60,
+          unit: 'min',
+        },
+      ]);
+
+      await insertAuditLog({
+        organizationId: ctx.activeOrganizationId,
+        ctx,
         action: 'RULE_VERSION_PUBLISHED',
         entityType: 'rule_version',
-        entityId: newRule.id,
-        deviceId: actor.deviceId,
+        entityId: String(rvRow.id),
         reason: 'Publicação de nova versão normativa preservando histórico imutável de eventos.',
-        afterSummary: `${newRule.versionLabel} (${newRule.validationState})`,
+        afterSummary: `${rvRow.version_label} (${rvRow.validation_state})`,
       });
-      saveStore(store);
 
-      res.status(201).json({ ruleVersion: newRule });
+      res.status(201).json({ ruleVersion: rvRow });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao publicar versão de regra.' });
+      sendError(res, err, 'Erro ao publicar versão de regra.');
     }
   });
 
   // PATCH /api/riders/:id/consents (Section 12 LGPD consent management)
-  app.patch('/api/riders/:id/consents', (req, res) => {
+  app.patch('/api/riders/:id/consents', async (req, res) => {
     try {
-      const store = getStore();
-      const actor = getActorContext(req);
-      const rider = store.riders.find((r) => r.id === req.params.id);
-      if (!rider) throw new HttpError(404, 'Ciclista não encontrado.');
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const targetRiderId = req.params.id;
+      const isSelf = ctx.linkedRiderId === targetRiderId;
+      const canEdit = isSelf || ctx.isSaasAdmin || ctx.permissions.has('registration.write');
+      if (!canEdit) {
+        throw new HttpError(403, 'Apenas o titular autenticado pode alterar suas preferências LGPD.');
+      }
+
+      const { data: rider, error: riderErr } = await admin
+        .from('riders')
+        .select('*')
+        .eq('id', targetRiderId)
+        .single();
+      if (riderErr || !rider) throw new HttpError(404, 'Ciclista não encontrado.');
 
       const { marketingOptIn, emergencyContactName, emergencyContactPhone } = req.body as {
         marketingOptIn?: boolean;
@@ -1536,46 +3594,156 @@ async function startServer() {
         emergencyContactPhone?: string;
       };
 
-      if (typeof marketingOptIn === 'boolean') rider.marketingOptIn = marketingOptIn;
-      if (emergencyContactName) rider.emergencyContactName = emergencyContactName.trim();
-      if (emergencyContactPhone) rider.emergencyContactPhone = emergencyContactPhone.trim();
+      if (typeof marketingOptIn === 'boolean') {
+        await admin
+          .from('riders')
+          .update({
+            marketing_opt_in: marketingOptIn,
+            marketing_opt_in_at: marketingOptIn ? new Date().toISOString() : null,
+          })
+          .eq('id', targetRiderId);
+      }
 
-      appendAudit({
-        tenantId: actor.tenantId,
-        actorName: actor.actorName,
-        actorRole: actor.actorRole,
+      if (emergencyContactName && emergencyContactPhone) {
+        const { data: existingEc } = await admin
+          .from('rider_emergency_contacts')
+          .select('id')
+          .eq('rider_id', targetRiderId)
+          .limit(1)
+          .maybeSingle();
+
+        if (existingEc) {
+          await admin
+            .from('rider_emergency_contacts')
+            .update({
+              contact_name: emergencyContactName.trim(),
+              contact_phone: emergencyContactPhone.trim(),
+            })
+            .eq('id', existingEc.id);
+        } else {
+          await admin.from('rider_emergency_contacts').insert({
+            rider_id: targetRiderId,
+            contact_name: emergencyContactName.trim(),
+            contact_phone: emergencyContactPhone.trim(),
+            retention_until: rider.retention_policy_until,
+          });
+        }
+      }
+
+      await insertAuditLog({
+        organizationId: ctx.activeOrganizationId,
+        ctx,
         action: 'LGPD_CONSENT_UPDATED',
         entityType: 'rider',
-        entityId: rider.id,
-        deviceId: actor.deviceId,
+        entityId: targetRiderId,
         reason: 'Atualização de preferências LGPD e contato de emergência pelo titular.',
       });
-      saveStore(store);
-      res.json({ rider });
+
+      res.json({ ok: true });
     } catch (err) {
-      if (err instanceof HttpError) res.status(err.status).json({ error: err.message });
-      else res.status(500).json({ error: 'Erro ao atualizar preferências LGPD.' });
+      sendError(res, err, 'Erro ao atualizar preferências LGPD.');
     }
   });
 
   // GET /api/riders/:id/qualifications/:edition
-  app.get('/api/riders/:id/qualifications/:edition', (req, res) => {
-    const store = getStore();
-    const rider = store.riders.find((r) => r.id === req.params.id);
-    if (!rider) {
-      res.status(404).json({ error: 'Ciclista não encontrado.' });
-      return;
+  app.get('/api/riders/:id/qualifications/:edition', async (req, res) => {
+    try {
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const targetRiderId = req.params.id;
+      const canView =
+        ctx.linkedRiderId === targetRiderId ||
+        ctx.isSaasAdmin ||
+        ctx.permissions.has('result.read') ||
+        ctx.permissions.has('registration.read');
+      if (!canView) {
+        throw new HttpError(403, 'Sem permissão para consultar qualificação deste ciclista.');
+      }
+
+      const { data: riderRow, error: riderErr } = await admin
+        .from('riders')
+        .select('*')
+        .eq('id', targetRiderId)
+        .single();
+      if (riderErr || !riderRow) throw new HttpError(404, 'Ciclista não encontrado.');
+
+      const rider: RiderProfile = {
+        id: String(riderRow.id),
+        fullName: String(riderRow.full_name),
+        email: String(riderRow.email),
+        birthDate: String(riderRow.birth_date),
+        cityState: String(riderRow.city_state),
+        clubAffiliation: String(riderRow.home_club_name || 'Independente'),
+        emergencyContactName: 'Restrito (LGPD)',
+        emergencyContactPhone: 'Restrito (LGPD)',
+        participationConsentAt: String(riderRow.participation_consent_at),
+        marketingOptIn: Boolean(riderRow.marketing_opt_in),
+        retentionPolicyUntil: String(riderRow.retention_policy_until),
+      };
+
+      const editionParam = req.params.edition;
+      const edition =
+        editionParam === 'SR-2026' || editionParam === 'SR-2027' ? editionParam : 'PBP-2027';
+
+      const [qualData, editionConfig] = await Promise.all([
+        loadMappedEventsAndResultsForQualification(rider.id),
+        loadQualificationConfig(edition),
+      ]);
+
+      const evaluation = evaluateRiderQualification({
+        rider,
+        edition,
+        events: qualData.events,
+        results: qualData.results,
+        editionConfig,
+      });
+      res.json({ qualification: evaluation });
+    } catch (err) {
+      sendError(res, err, 'Erro ao avaliar qualificação.');
     }
-    const editionParam = req.params.edition;
-    const edition =
-      editionParam === 'SR-2026' || editionParam === 'SR-2027' ? editionParam : 'PBP-2027';
-    const evaluation = evaluateRiderQualification({
-      rider,
-      edition,
-      events: store.events,
-      results: store.results,
-    });
-    res.json({ qualification: evaluation });
+  });
+
+  // GET /api/files/:id/signed-url (Private Storage temporary URL)
+  app.get('/api/files/:id/signed-url', async (req, res) => {
+    try {
+      const ctx = await resolveAuthenticatedContext(req);
+      const admin = getSupabaseAdmin();
+      const { data: fileRow, error: fileErr } = await admin
+        .from('files')
+        .select('*')
+        .eq('id', req.params.id)
+        .single();
+      if (fileErr || !fileRow) throw new HttpError(404, 'Arquivo não encontrado.');
+
+      const isOrgMember = ctx.memberships.some(
+        (m) => m.organizationId === String(fileRow.organization_id),
+      );
+      let isPublicGpx = false;
+      if (fileRow.file_category === 'gpx_route') {
+        const { data: rv } = await admin
+          .from('route_versions')
+          .select('events:event_id(status)')
+          .eq('gpx_file_id', fileRow.id)
+          .maybeSingle();
+        const ev = Array.isArray(rv?.events) ? rv?.events[0] : rv?.events;
+        if (ev && ['published', 'in_operation', 'closed'].includes(String(ev.status))) {
+          isPublicGpx = true;
+        }
+      }
+      if (!ctx.isSaasAdmin && !isOrgMember && !isPublicGpx) {
+        throw new HttpError(403, 'Acesso negado ao arquivo privado.');
+      }
+
+      const { data: signed, error: signErr } = await admin.storage
+        .from(String(fileRow.storage_bucket))
+        .createSignedUrl(String(fileRow.storage_object_path), 120);
+      if (signErr || !signed) {
+        throw new HttpError(500, signErr?.message || 'Erro ao gerar URL assinada.');
+      }
+      res.json({ signedUrl: signed.signedUrl, expiresInSeconds: 120 });
+    } catch (err) {
+      sendError(res, err, 'Erro ao obter URL assinada.');
+    }
   });
 
   // Vite middleware in development, static dist in production

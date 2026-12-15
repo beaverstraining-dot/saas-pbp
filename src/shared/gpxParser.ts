@@ -1,3 +1,4 @@
+import { XMLParser } from 'fast-xml-parser';
 import type { RouteCoordinate } from './types.ts';
 
 export interface ParsedGpxResult {
@@ -8,6 +9,7 @@ export interface ParsedGpxResult {
   pointCount: number;
   duplicatePointsDetected: number;
   previewPoints: RouteCoordinate[];
+  trackPoints: Array<{ lat: number; lon: number; ele: number }>;
 }
 
 function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -22,13 +24,80 @@ function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): nu
   return R * c;
 }
 
+const gpxXmlParser = new XMLParser({
+  ignoreAttributes: false,
+  attributeNamePrefix: '@_',
+  removeNSPrefix: true,
+  trimValues: true,
+  parseTagValue: true,
+  parseAttributeValue: false,
+  isArray: (tagName) =>
+    tagName === 'trk' ||
+    tagName === 'trkseg' ||
+    tagName === 'trkpt' ||
+    tagName === 'rte' ||
+    tagName === 'rtept',
+});
+
+function toArray<T>(val: T | T[] | undefined | null): T[] {
+  if (!val) return [];
+  return Array.isArray(val) ? val : [val];
+}
+
+function parseRawPoint(pt: unknown): { lat: number; lon: number; ele: number } | null {
+  if (!pt || typeof pt !== 'object') return null;
+  const record = pt as Record<string, unknown>;
+  const lat = Number(record['@_lat']);
+  const lon = Number(record['@_lon']);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
+    return null;
+  }
+  const rawEle = record.ele;
+  const eleNum =
+    typeof rawEle === 'object' && rawEle !== null && '#text' in rawEle
+      ? Number((rawEle as Record<string, unknown>)['#text'])
+      : Number(rawEle);
+  const ele = Number.isFinite(eleNum) ? eleNum : 0;
+  return { lat, lon, ele };
+}
+
 /**
- * Lightweight, dependency-free GPX XML parser usable in both Node.js and Browser.
- * Extracts <trkpt> and <rtept> points, validates geometry, detects duplicate coordinates,
- * and computes technical distance and cumulative elevation gain (D+).
+ * Standards-compliant GPX XML parser backed by fast-xml-parser (Node.js + Browser).
+ * Handles XML declarations, namespaces, CDATA, <trk>/<trkseg>/<trkpt> and <rte>/<rtept>,
+ * computes Haversine distance, cumulative elevation gain (D+), and duplicate point detection.
  */
 export function parseGpxXml(xml: string): ParsedGpxResult {
-  if (!xml || !xml.includes('<gpx')) {
+  if (!xml || typeof xml !== 'string') {
+    return {
+      valid: false,
+      error: 'Arquivo GPX inválido: conteúdo vazio.',
+      technicalDistanceKm: 0,
+      elevationGainM: 0,
+      pointCount: 0,
+      duplicatePointsDetected: 0,
+      previewPoints: [],
+      trackPoints: [],
+    };
+  }
+
+  let doc: Record<string, unknown>;
+  try {
+    doc = gpxXmlParser.parse(xml) as Record<string, unknown>;
+  } catch {
+    return {
+      valid: false,
+      error: 'Arquivo GPX inválido: erro ao interpretar XML.',
+      technicalDistanceKm: 0,
+      elevationGainM: 0,
+      pointCount: 0,
+      duplicatePointsDetected: 0,
+      previewPoints: [],
+      trackPoints: [],
+    };
+  }
+
+  const gpxNode = doc?.gpx as Record<string, unknown> | undefined;
+  if (!gpxNode || typeof gpxNode !== 'object') {
     return {
       valid: false,
       error: 'Arquivo GPX inválido: tag raiz <gpx> não encontrada.',
@@ -37,29 +106,28 @@ export function parseGpxXml(xml: string): ParsedGpxResult {
       pointCount: 0,
       duplicatePointsDetected: 0,
       previewPoints: [],
+      trackPoints: [],
     };
   }
 
-  const pointRegex = /<(?:trkpt|rtept)\b([^>]*)>([\s\S]*?)<\/(?:trkpt|rtept)>|<(?:trkpt|rtept)\b([^>]*)\/>/gi;
   const rawPoints: Array<{ lat: number; lon: number; ele: number }> = [];
 
-  let match: RegExpExecArray | null;
-  while ((match = pointRegex.exec(xml)) !== null) {
-    const attrs = match[1] || match[3] || '';
-    const inner = match[2] || '';
-    const latMatch = /lat=["']([^"']+)["']/i.exec(attrs);
-    const lonMatch = /lon=["']([^"']+)["']/i.exec(attrs);
-    if (!latMatch || !lonMatch) continue;
-
-    const lat = Number(latMatch[1]);
-    const lon = Number(lonMatch[1]);
-    if (Number.isNaN(lat) || Number.isNaN(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) {
-      continue;
+  for (const trk of toArray(gpxNode.trk as Record<string, unknown>[])) {
+    for (const seg of toArray(trk?.trkseg as Record<string, unknown>[])) {
+      for (const pt of toArray(seg?.trkpt)) {
+        const parsed = parseRawPoint(pt);
+        if (parsed) rawPoints.push(parsed);
+      }
     }
+  }
 
-    const eleMatch = /<ele>\s*([^<\s]+)\s*<\/ele>/i.exec(inner);
-    const ele = eleMatch && !Number.isNaN(Number(eleMatch[1])) ? Number(eleMatch[1]) : 0;
-    rawPoints.push({ lat, lon, ele });
+  if (rawPoints.length === 0) {
+    for (const rte of toArray(gpxNode.rte as Record<string, unknown>[])) {
+      for (const pt of toArray(rte?.rtept)) {
+        const parsed = parseRawPoint(pt);
+        if (parsed) rawPoints.push(parsed);
+      }
+    }
   }
 
   if (rawPoints.length < 2) {
@@ -71,6 +139,7 @@ export function parseGpxXml(xml: string): ParsedGpxResult {
       pointCount: rawPoints.length,
       duplicatePointsDetected: 0,
       previewPoints: [],
+      trackPoints: rawPoints,
     };
   }
 
@@ -111,7 +180,24 @@ export function parseGpxXml(xml: string): ParsedGpxResult {
     pointCount: rawPoints.length,
     duplicatePointsDetected: duplicates,
     previewPoints,
+    trackPoints: rawPoints,
   };
+}
+
+/**
+ * Converts parsed GPX track points into PostGIS EWKT LineString (SRID 4326).
+ */
+export function buildRouteEwkt(points: Array<{ lat: number; lon: number }>): string {
+  const nonDup: Array<{ lat: number; lon: number }> = [];
+  for (const pt of points) {
+    const prev = nonDup[nonDup.length - 1];
+    if (!prev || prev.lat !== pt.lat || prev.lon !== pt.lon) {
+      nonDup.push(pt);
+    }
+  }
+  const source = nonDup.length >= 2 ? nonDup : points;
+  const coordList = source.map((p) => `${p.lon.toFixed(6)} ${p.lat.toFixed(6)}`).join(', ');
+  return `SRID=4326;LINESTRING(${coordList})`;
 }
 
 /**

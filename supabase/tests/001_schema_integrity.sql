@@ -1,17 +1,17 @@
 -- ============================================================================
--- Teste 001: Integridade Estrutural do Schema (Tabelas, Extensões, PKs, FKs, RLS, GiST)
+-- Teste 001: Integridade Estrutural do Schema (47 Tabelas, Extensões, PKs, RLS, GiST e Buckets)
 -- Execução controlada (somente leitura; não altera dados).
 -- ============================================================================
 
 DO $$
 DECLARE
   v_expected_tables TEXT[] := ARRAY[
-    'organizations', 'riders', 'rider_emergency_contacts', 'rider_auth_links',
+    'organizations', 'riders', 'rider_emergency_contacts', 'rider_auth_links', 'rider_claim_tokens',
     'organization_riders', 'saas_platform_admins',
-    'roles', 'permissions', 'organization_roles', 'role_permissions', 'memberships',
+    'roles', 'permissions', 'organization_roles', 'role_permissions', 'organization_role_permissions', 'memberships',
     'rule_sets', 'rule_versions', 'rule_parameters',
     'events', 'event_authorizations', 'event_staff',
-    'files', 'route_versions', 'controls', 'control_windows',
+    'files', 'route_versions', 'controls', 'control_assignments', 'control_windows',
     'registrations', 'registration_consents', 'checkins', 'start_records',
     'passage_records', 'passage_corrections', 'incidents', 'abandonments',
     'result_versions', 'result_reviews', 'homologation_submissions', 'homologation_confirmations',
@@ -19,13 +19,18 @@ DECLARE
     'payments', 'financial_transactions', 'financial_allocations',
     'audit_logs', 'devices', 'sync_batches', 'sync_items'
   ];
+  v_expected_buckets TEXT[] := ARRAY[
+    'gpx-routes', 'control-evidences', 'sanction-proofs', 'financial-receipts', 'homologation-exports'
+  ];
   v_tbl TEXT;
+  v_bkt TEXT;
   v_missing TEXT[] := '{}';
   v_no_rls TEXT[] := '{}';
   v_no_pk TEXT[] := '{}';
   v_rls BOOLEAN;
   v_has_pk BOOLEAN;
   v_gist_count INTEGER;
+  v_bkt_public BOOLEAN;
 BEGIN
   -- 1. Verificar extensões obrigatórias
   IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis') THEN
@@ -35,7 +40,7 @@ BEGIN
     RAISE EXCEPTION 'FALHA 001: Extensão pgcrypto não encontrada.';
   END IF;
 
-  -- 2. Verificar existência, PK e RLS em todas as 44 tabelas previstas
+  -- 2. Verificar existência, PK e RLS em todas as 47 tabelas previstas
   FOREACH v_tbl IN ARRAY v_expected_tables LOOP
     IF to_regclass('public.' || v_tbl) IS NULL THEN
       v_missing := array_append(v_missing, v_tbl);
@@ -84,6 +89,22 @@ BEGIN
     RAISE EXCEPTION 'FALHA 001: Esperados pelo menos 3 índices GiST espaciais, encontrados %.', v_gist_count;
   END IF;
 
-  RAISE NOTICE 'PASSOU 001: % tabelas validadas com PK, RLS e % índices GiST.', array_length(v_expected_tables, 1), v_gist_count;
+  -- 4. Verificar buckets privados no Supabase Storage (quando o schema storage está presente)
+  IF to_regclass('storage.buckets') IS NOT NULL THEN
+    FOREACH v_bkt IN ARRAY v_expected_buckets LOOP
+      SELECT b.public INTO v_bkt_public
+      FROM storage.buckets b
+      WHERE b.id = v_bkt;
+
+      IF v_bkt_public IS NULL THEN
+        RAISE EXCEPTION 'FALHA 001: Bucket privado % ausente em storage.buckets.', v_bkt;
+      END IF;
+      IF v_bkt_public = TRUE THEN
+        RAISE EXCEPTION 'FALHA 001: Bucket % não pode ser público.', v_bkt;
+      END IF;
+    END LOOP;
+  END IF;
+
+  RAISE NOTICE 'PASSOU 001: % tabelas validadas com PK, RLS, % índices GiST e buckets privados.', array_length(v_expected_tables, 1), v_gist_count;
 END
 $$;

@@ -83,6 +83,7 @@ CREATE TRIGGER trg_rider_emergency_updated_at
   FOR EACH ROW EXECUTE FUNCTION private.set_updated_at();
 
 -- Vínculo entre identidade global do ciclista e conta Supabase Auth (auth.users)
+-- Garante relação 1:1 estrita (um ciclista = no máximo uma conta Auth; uma conta = no máximo um ciclista)
 CREATE TABLE public.rider_auth_links (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   rider_id UUID NOT NULL REFERENCES public.riders(id) ON DELETE CASCADE,
@@ -90,10 +91,27 @@ CREATE TABLE public.rider_auth_links (
   verified_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
   UNIQUE (rider_id, user_id),
+  UNIQUE (rider_id),
   UNIQUE (user_id)
 );
 
 CREATE INDEX idx_rider_auth_links_user ON public.rider_auth_links (user_id);
+
+-- Tokens de reivindicação emitidos por organização autorizada para vincular ciclista pré-cadastrado
+CREATE TABLE public.rider_claim_tokens (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES public.organizations(id) ON DELETE CASCADE,
+  rider_id UUID NOT NULL REFERENCES public.riders(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE CHECK (token_hash ~ '^[a-fA-F0-9]{64}$'),
+  expires_at TIMESTAMPTZ NOT NULL,
+  claimed_by_user_id UUID REFERENCES auth.users(id),
+  claimed_at TIMESTAMPTZ,
+  created_by_user_id UUID REFERENCES auth.users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc', now()),
+  CONSTRAINT chk_rider_claim_expiry CHECK (expires_at > created_at)
+);
+
+CREATE INDEX idx_rider_claim_tokens_rider ON public.rider_claim_tokens (rider_id, expires_at);
 
 -- Vínculo esportivo/associativo entre ciclista global e organização (separado de permissões RBAC)
 CREATE TABLE public.organization_riders (
