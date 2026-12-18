@@ -25,7 +25,7 @@ O modelo físico implementado nas 13 migrations preserva todas as entidades, cha
 
 ---
 
-## 2. Estrutura das 13 Migrations (`supabase/migrations/`) — 47 Tabelas com 100% RLS
+## 2. Estrutura das 14 Migrations (`supabase/migrations/`) — 47 Tabelas com 100% RLS
 
 1. `20261215000100_extensions.sql` — Schemas `extensions` e `private`, instalação de `postgis` e `pgcrypto` no schema `extensions`, e funções utilitárias `prevent_append_only_mutation` / `set_updated_at`.
 2. `20261215000200_identity_organizations.sql` — `organizations`, `riders`, `rider_emergency_contacts`, `rider_auth_links`, `rider_claim_tokens`, `organization_riders`, `saas_platform_admins`.
@@ -40,6 +40,9 @@ O modelo físico implementado nas 13 migrations preserva todas as entidades, cha
 11. `20261215001100_financial.sql` — `payments`, `financial_transactions` (append-only), `financial_allocations` e restrição `RN-018` para BRM.
 12. `20261215001200_audit_offline_sync.sql` — `audit_logs` (append-only), `devices`, `sync_batches` e `sync_items`.
 13. `20261215001300_rls_policies.sql` — Habilitação de Row Level Security em **todas as 47 tabelas** de `public`, ocultamento de controles secretos (`RF-014`), isolamento LGPD e políticas privadas de `storage.objects`.
+14. `20261218000100_superadmin_rbac_admin_panel.sql` — Reconciliação idempotente de RBAC (`organization_roles`, `organization_role_permissions`, `memberships.organization_role_id`, `roles`, `permissions`, `role_permissions`, `saas_platform_admins`), bloqueio de acesso para organizações suspensas, proteção do último superadmin/fundador e bootstrap idempotente de `beaverstraining@gmail.com`.
+
+> **Padrão obrigatório de idempotência**: toda nova migration deve ser 100% reexecutável com segurança (`IF NOT EXISTS`, checagens em `pg_catalog`/`information_schema`, `ON CONFLICT`, proteção de triggers/políticas e sem consultas diretas a objetos possivelmente ausentes).
 
 ---
 
