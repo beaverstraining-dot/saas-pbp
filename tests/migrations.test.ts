@@ -17,12 +17,16 @@ function readSqlFiles(dir: string): Array<{ name: string; content: string }> {
     }));
 }
 
-test('migrations: 14 ordered migrations exist, 20261218000100 is present, and every public table has RLS enabled', () => {
+test('migrations: 15 ordered migrations exist, 20261218000200 is present, and every public table has RLS enabled', () => {
   const migrations = readSqlFiles(migrationsDir);
-  assert.equal(migrations.length, 14);
+  assert.equal(migrations.length, 15);
+  assert.equal(
+    migrations[migrations.length - 2].name,
+    '20261218000100_superadmin_rbac_admin_panel.sql',
+  );
   assert.equal(
     migrations[migrations.length - 1].name,
-    '20261218000100_superadmin_rbac_admin_panel.sql',
+    '20261218000200_fix_memberships_privileges_and_rls.sql',
   );
 
   const createdTables = new Set<string>();
@@ -37,7 +41,7 @@ test('migrations: 14 ordered migrations exist, 20261218000100 is present, and ev
     }
 
     const rlsMatches = m.content.matchAll(
-      /ALTER\s+TABLE\s+public\.([a-z0-9_]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi,
+      /ALTER\s+TABLE(?:\s+public\.)?([a-z0-9_]+)\s+ENABLE\s+ROW\s+LEVEL\s+SECURITY/gi,
     );
     for (const match of rlsMatches) {
       rlsEnabledTables.add(match[1]);
@@ -52,15 +56,16 @@ test('migrations: 14 ordered migrations exist, 20261218000100 is present, and ev
     );
   }
 
-  const latestSql = migrations[migrations.length - 1].content;
-  assert.ok(latestSql.includes('beaverstraining@gmail.com'));
-  assert.ok(latestSql.includes('private.guard_saas_admin_mutation()'));
-  assert.ok(latestSql.includes("authorization_status <> 'suspended'"));
-  assert.ok(latestSql.includes("NOTIFY pgrst, 'reload schema'"));
+  const stage1Sql = migrations[migrations.length - 2].content;
+  assert.ok(stage1Sql.includes('beaverstraining@gmail.com'));
+  assert.ok(stage1Sql.includes('private.guard_saas_admin_mutation()'));
+  assert.ok(stage1Sql.includes("authorization_status <> 'suspended'"));
+  assert.ok(stage1Sql.includes("NOTIFY pgrst, 'reload schema'"));
 
   const rbacSqlTest = fs.readFileSync(path.join(testsDir, '004_rbac_permissions.sql'), 'utf8');
   assert.ok(rbacSqlTest.includes('saas_platform_admins'));
   assert.ok(rbacSqlTest.includes("authorization_status = 'suspended'"));
+  assert.ok(rbacSqlTest.includes("has_table_privilege('authenticated', 'public.memberships', 'SELECT')"));
 });
 
 test('migrations: 20261218000100 reconciles RBAC tables before has_org_permission and is strictly idempotent', () => {
@@ -95,6 +100,39 @@ test('migrations: 20261218000100 reconciles RBAC tables before has_org_permissio
   // Bootstrap audit log must guard against duplicate rows on re-run
   assert.ok(latestSql.includes("al.action = 'SAAS_SUPERADMIN_BOOTSTRAP'"));
   assert.ok(latestSql.includes("to_regclass('public.audit_logs') IS NOT NULL"));
+});
+
+test('migrations: 20261218000200 fixes memberships SQL privileges, preserves non-recursive RLS, denies anon, and is idempotent', () => {
+  const fixSql = fs.readFileSync(
+    path.join(migrationsDir, '20261218000200_fix_memberships_privileges_and_rls.sql'),
+    'utf8',
+  );
+
+  // Grants & Revokes
+  assert.ok(fixSql.includes('GRANT USAGE ON SCHEMA public TO authenticated'));
+  assert.ok(fixSql.includes('GRANT USAGE ON SCHEMA public TO service_role'));
+  assert.ok(fixSql.includes('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.memberships TO authenticated'));
+  assert.ok(fixSql.includes('GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role'));
+  assert.ok(fixSql.includes('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon'));
+
+  // Non-recursive direct RLS policy for own memberships + admin policy via SECURITY DEFINER
+  assert.ok(fixSql.includes('CREATE POLICY memberships_select_own ON public.memberships'));
+  assert.ok(fixSql.includes('USING (user_id = auth.uid())'));
+  assert.ok(fixSql.includes('CREATE POLICY memberships_select_admin ON public.memberships'));
+  assert.ok(fixSql.includes("private.has_org_permission(organization_id, 'org.manage_members')"));
+
+  // Verified Auth identity check for founder superadmin bootstrap
+  assert.ok(fixSql.includes('au.email_confirmed_at IS NOT NULL'));
+
+  // Strict idempotency & existence checks
+  assert.ok(fixSql.includes("to_regclass('public.memberships') IS NOT NULL"));
+  assert.ok(fixSql.includes("to_regclass('public.organization_role_permissions') IS NOT NULL"));
+  const bareCreateTables = fixSql.match(/CREATE\s+TABLE\s+(?!IF\s+NOT\s+EXISTS)/gi);
+  assert.equal(bareCreateTables, null, 'All CREATE TABLE statements in 20261218000200 must use IF NOT EXISTS');
+  const bareCreateIndexes = fixSql.match(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?!IF\s+NOT\s+EXISTS)/gi);
+  assert.equal(bareCreateIndexes, null, 'All CREATE INDEX statements in 20261218000200 must use IF NOT EXISTS');
+  const bareAddCols = fixSql.match(/ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS)/gi);
+  assert.equal(bareAddCols, null, 'All ADD COLUMN statements in 20261218000200 must use IF NOT EXISTS');
 });
 
 test('migrations: no unsafe jsonb_populate_record triggers on PostGIS tables and no wrong gpx bucket names', () => {

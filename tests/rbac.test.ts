@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createApp } from '../server.ts';
@@ -1064,5 +1066,86 @@ test('RBAC 8-12: beaverstraining@gmail.com superadmin full governance, audit tra
       db.tables.audit_logs.some((a) => a.action === 'SAAS_ADMIN_REVOKED'),
       'SAAS_ADMIN_REVOKED must be audited',
     );
+  });
+});
+
+test('RBAC Scenarios A-E: resolveAuthenticatedContext uses user JWT path, denies unconfirmed superadmin, and enforces user-scoped memberships', async () => {
+  const supabaseServerSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'server', 'supabase.ts'),
+    'utf8',
+  );
+  assert.ok(
+    supabaseServerSrc.includes('adminClientOverride ?? createUserSupabaseClient(token)'),
+    'resolveAuthenticatedContext must default to user JWT client (authenticated role + RLS) in runtime',
+  );
+
+  const db = seedFixture();
+  // Unconfirmed account even if present in saas_platform_admins cannot obtain isSaasAdmin=true
+  db.addUser('tok-unconfirmed-admin', {
+    id: '77777777-7777-4777-8777-777777777777',
+    email: 'beaverstraining@gmail.com',
+    user_metadata: { full_name: 'Unconfirmed Clone' },
+    email_confirmed_at: null,
+    created_at: '2026-12-18T00:00:00Z',
+    last_sign_in_at: null,
+  });
+  db.tables.saas_platform_admins.push({
+    user_id: '77777777-7777-4777-8777-777777777777',
+    is_active: true,
+    granted_by: null,
+    reason: 'Conta sem confirmação de e-mail',
+    created_at: '2026-12-18T00:00:00Z',
+    updated_at: '2026-12-18T00:00:00Z',
+  });
+
+  await withTestServer(db, async (baseUrl) => {
+    const unconfirmedMe = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Authorization: 'Bearer tok-unconfirmed-admin' },
+    });
+    assert.equal(unconfirmedMe.status, 200);
+    const unconfirmedJson = (await unconfirmedMe.json()) as { isSaasAdmin: boolean };
+    assert.equal(unconfirmedJson.isSaasAdmin, false);
+
+    // Scenario A & B: Authenticated standard user gets only their own memberships; 0-org user succeeds without errors
+    const orgAMe = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Authorization: 'Bearer tok-orga' },
+    });
+    assert.equal(orgAMe.status, 200);
+    const orgAJson = (await orgAMe.json()) as {
+      memberships: Array<{ organizationId: string }>;
+    };
+    assert.equal(orgAJson.memberships.length, 1);
+    assert.equal(orgAJson.memberships[0].organizationId, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+
+    // Scenario C: Org A admin cannot access Org B memberships or switch context into Org B
+    const orgACross = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: {
+        Authorization: 'Bearer tok-orga',
+        'x-organization-id': 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      },
+    });
+    assert.equal(orgACross.status, 403);
+
+    // Scenario D: Superadmin with 0 memberships accesses global admin endpoints cleanly
+    db.tables.memberships = db.tables.memberships.filter(
+      (m) => m.user_id !== '11111111-1111-4111-8111-111111111111',
+    );
+    const founderMeNoOrg = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Authorization: 'Bearer tok-founder' },
+    });
+    assert.equal(founderMeNoOrg.status, 200);
+    const founderNoOrgJson = (await founderMeNoOrg.json()) as {
+      isSaasAdmin: boolean;
+      memberships: unknown[];
+      effectiveRole: string;
+    };
+    assert.equal(founderNoOrgJson.isSaasAdmin, true);
+    assert.deepEqual(founderNoOrgJson.memberships, []);
+    assert.equal(founderNoOrgJson.effectiveRole, 'saas_admin');
+
+    const founderOverview = await fetch(`${baseUrl}/api/admin/overview`, {
+      headers: { Authorization: 'Bearer tok-founder' },
+    });
+    assert.equal(founderOverview.status, 200);
   });
 });

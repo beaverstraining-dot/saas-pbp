@@ -223,7 +223,7 @@ BEGIN
   END;
   IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.9: Superadmin conseguiu revogar a si mesmo.'; END IF;
 
-  -- Remoção física de saas_platform_admins é proibida
+  -- 10b. Remoção física de saas_platform_admins é proibida
   EXECUTE 'RESET ROLE';
   v_blocked := FALSE;
   BEGIN
@@ -233,7 +233,79 @@ BEGIN
   END;
   IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.10: Permitiu exclusão física em saas_platform_admins.'; END IF;
 
-  RAISE NOTICE 'PASSOU 004: Permissões RBAC base, overrides customizados, suspensão, superadmin e anti-spoofing validados.';
+  -- 11. Privilégios SQL mínimos de public.memberships: authenticated possui USAGE+SELECT, anon bloqueado, RLS ativo
+  IF NOT has_schema_privilege('authenticated', 'public', 'USAGE') THEN
+    RAISE EXCEPTION 'FALHA 004.11a: Role authenticated sem USAGE no schema public.';
+  END IF;
+  IF NOT has_table_privilege('authenticated', 'public.memberships', 'SELECT') THEN
+    RAISE EXCEPTION 'FALHA 004.11b: Role authenticated sem SELECT em public.memberships.';
+  END IF;
+  IF has_table_privilege('anon', 'public.memberships', 'SELECT') THEN
+    RAISE EXCEPTION 'FALHA 004.11c: Role anon não pode ter SELECT em public.memberships.';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND c.relname = 'memberships' AND c.relrowsecurity = TRUE
+  ) THEN
+    RAISE EXCEPTION 'FALHA 004.11d: RLS precisa permanecer habilitado em public.memberships.';
+  END IF;
+
+  -- 12. Cenário A & B: Usuário autenticado sem organização consulta memberships sem erro (0 linhas) e usuário comum vê somente o próprio vínculo
+  DECLARE
+    v_user_outsider UUID := gen_random_uuid();
+    v_user_other_org_admin UUID := gen_random_uuid();
+    v_org_other UUID := gen_random_uuid();
+    v_role_org_admin UUID;
+  BEGIN
+    INSERT INTO auth.users (id, instance_id, aud, role, email, email_confirmed_at, created_at, updated_at)
+    VALUES
+      (v_user_outsider, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'semorg@rbac.test', now(), now(), now()),
+      (v_user_other_org_admin, '00000000-0000-0000-0000-000000000000', 'authenticated', 'authenticated', 'outroadmin@rbac.test', now(), now(), now());
+
+    SELECT id INTO v_role_org_admin FROM public.roles WHERE code = 'org_admin';
+    INSERT INTO public.organizations (id, slug, name, city_state, authorization_status, allow_brm, contact_email)
+    VALUES (v_org_other, 'org-outra-rbac', 'Outra Org RBAC', 'MG', 'amateur_only', FALSE, 'outra@test.br');
+    INSERT INTO public.memberships (organization_id, user_id, role_id, status)
+    VALUES (v_org_other, v_user_other_org_admin, v_role_org_admin, 'active');
+
+    -- Usuário sem organização não sofre permission denied
+    EXECUTE 'SET LOCAL ROLE authenticated';
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_outsider::text, 'role', 'authenticated')::text, true);
+    SELECT count(*) INTO v_count FROM public.memberships;
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'FALHA 004.12a: Usuário sem organização visualizou % vínculos alheios.', v_count;
+    END IF;
+
+    -- Usuário comum (auditor) vê apenas o próprio vínculo e NÃO vê os demais da mesma organização
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_auditor::text, 'role', 'authenticated')::text, true);
+    SELECT count(*) INTO v_count FROM public.memberships;
+    IF v_count <> 1 THEN
+      RAISE EXCEPTION 'FALHA 004.12b: Usuário comum deveria enxergar exatamente 1 próprio membership, viu %.', v_count;
+    END IF;
+    SELECT count(*) INTO v_count FROM public.memberships WHERE user_id = v_user_fiscal;
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'FALHA 004.12c: Usuário comum visualizou membership de outro usuário.';
+    END IF;
+
+    -- Cenário C: Administrador da outra organização vê apenas sua organização, nunca v_org
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_other_org_admin::text, 'role', 'authenticated')::text, true);
+    SELECT count(*) INTO v_count FROM public.memberships WHERE organization_id = v_org;
+    IF v_count <> 0 THEN
+      RAISE EXCEPTION 'FALHA 004.12d: Admin da outra organização vazou memberships de v_org.';
+    END IF;
+
+    -- Cenário D: Superadmin sem membership ativo na outra organização mantém visão global controlada
+    PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_results::text, 'role', 'authenticated')::text, true);
+    SELECT count(*) INTO v_count FROM public.memberships WHERE organization_id = v_org_other;
+    IF v_count <> 1 THEN
+      RAISE EXCEPTION 'FALHA 004.12e: Superadmin ativo não acessou visibilidade global esperada em memberships.';
+    END IF;
+
+    EXECUTE 'RESET ROLE';
+  END;
+
+  RAISE NOTICE 'PASSOU 004: Permissões RBAC base, overrides customizados, privilégios/RLS de memberships, suspensão, superadmin e anti-spoofing validados.';
 END
 $$;
 

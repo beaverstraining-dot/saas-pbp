@@ -55,9 +55,10 @@ async function main() {
   }
 
   if (!matchedUser.email_confirmed_at) {
-    console.warn(
-      `Aviso: o e-mail "${emailArg}" existe em auth.users (${matchedUser.id}), mas ainda não foi confirmado (email_confirmed_at nulo).`,
+    console.error(
+      `Acesso negado: o e-mail "${emailArg}" (user_id=${matchedUser.id}) ainda não foi confirmado (email_confirmed_at nulo). Confirme a conta antes de promover a superadmin.`,
     );
+    process.exit(2);
   }
 
   const { error: upsertErr } = await admin.from('saas_platform_admins').upsert(

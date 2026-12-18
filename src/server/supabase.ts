@@ -193,7 +193,16 @@ export async function resolveAuthenticatedContext(
   explicitOrgId?: string,
   adminClientOverride?: SupabaseClient,
 ): Promise<AuthenticatedContext> {
-  const admin = getSupabaseAdmin(adminClientOverride);
+  if (!adminClientOverride) {
+    const cfg = getSupabasePublicConfig();
+    if (!cfg.configured) {
+      throw new HttpError(
+        503,
+        `Integração Supabase pendente de configuração no servidor. Variáveis ausentes: ${cfg.missingEnvVars.join(', ')}.`,
+      );
+    }
+  }
+
   const authHeader = String(req.headers.authorization || '');
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
@@ -201,7 +210,11 @@ export async function resolveAuthenticatedContext(
     throw new HttpError(401, 'Autenticação obrigatória via Supabase Auth.');
   }
 
-  const { data: userData, error: userErr } = await admin.auth.getUser(token);
+  // Execute identity, membership, and RBAC resolution under the authenticated user's
+  // Supabase Auth JWT (`authenticated` role + PostgreSQL RLS) rather than bypassing RLS with service_role.
+  const db = adminClientOverride ?? createUserSupabaseClient(token);
+
+  const { data: userData, error: userErr } = await db.auth.getUser(token);
   if (userErr || !userData?.user) {
     throw new HttpError(401, 'Sessão Supabase inválida ou expirada. Faça login novamente.');
   }
@@ -216,18 +229,18 @@ export async function resolveAuthenticatedContext(
   // Query base tables directly without PostgREST composite-FK resource embedding
   // (avoids schema-cache errors on composite FKs such as fk_membership_org_role).
   const [membershipsRes, saasAdminRes, riderLinkRes] = await Promise.all([
-    admin
+    db
       .from('memberships')
       .select('id, organization_id, role_id, organization_role_id, status')
       .eq('user_id', user.id)
       .eq('status', 'active'),
-    admin
+    db
       .from('saas_platform_admins')
       .select('user_id, is_active')
       .eq('user_id', user.id)
       .eq('is_active', true)
       .maybeSingle(),
-    admin
+    db
       .from('rider_auth_links')
       .select('rider_id')
       .eq('user_id', user.id)
@@ -253,7 +266,12 @@ export async function resolveAuthenticatedContext(
     );
   }
 
-  const isSaasAdmin = Boolean(saasAdminRes.data?.is_active);
+  // Require real Supabase Auth UUID match AND verified email identity (never unconfirmed email comparison)
+  const isSaasAdmin = Boolean(
+    saasAdminRes.data?.is_active === true &&
+      String(saasAdminRes.data?.user_id || '') === String(user.id) &&
+      Boolean(user.email_confirmed_at),
+  );
   const linkedRiderId = riderLinkRes.data?.rider_id ? String(riderLinkRes.data.rider_id) : null;
   const rawMemberships = (membershipsRes.data || []) as MembershipRow[];
 
@@ -268,13 +286,13 @@ export async function resolveAuthenticatedContext(
 
     const [orgsRes, orgRolesRes] = await Promise.all([
       orgIds.length > 0
-        ? admin
+        ? db
             .from('organizations')
             .select('id, name, slug, is_active, allow_brm, authorization_status')
             .in('id', orgIds)
         : Promise.resolve({ data: [], error: null }),
       orgRoleIds.length > 0
-        ? admin
+        ? db
             .from('organization_roles')
             .select('id, organization_id, role_id, display_name, is_active')
             .in('id', orgRoleIds)
@@ -340,21 +358,21 @@ export async function resolveAuthenticatedContext(
 
       const [rolesRes, basePermsRes, orgPermsRes, permissionsCatalogRes] = await Promise.all([
         allRoleIds.length > 0
-          ? admin.from('roles').select('id, code, name').in('id', allRoleIds)
+          ? db.from('roles').select('id, code, name').in('id', allRoleIds)
           : Promise.resolve({ data: [], error: null }),
         allRoleIds.length > 0
-          ? admin
+          ? db
               .from('role_permissions')
               .select('role_id, permission_id')
               .in('role_id', allRoleIds)
           : Promise.resolve({ data: [], error: null }),
         validOrgRoleIds.length > 0
-          ? admin
+          ? db
               .from('organization_role_permissions')
               .select('organization_id, organization_role_id, permission_id')
               .in('organization_role_id', validOrgRoleIds)
           : Promise.resolve({ data: [], error: null }),
-        admin.from('permissions').select('id, code'),
+        db.from('permissions').select('id, code'),
       ]);
 
       if (rolesRes.error) {
