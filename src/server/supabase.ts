@@ -26,6 +26,8 @@ export interface VerifiedMembership {
   organizationName: string;
   organizationSlug: string;
   roleCode: string;
+  roleDisplayName: string;
+  organizationRoleId: string | null;
   uiRole: UserRole;
   permissions: string[];
   allowBrm: boolean;
@@ -75,7 +77,9 @@ export function getSupabasePublicConfig(): SupabasePublicConfig {
   };
 }
 
-export function getSupabaseAdmin(): SupabaseClient {
+export function getSupabaseAdmin(adminClientOverride?: SupabaseClient): SupabaseClient {
+  if (adminClientOverride) return adminClientOverride;
+
   const { url, anonKey, missingEnvVars } = getSupabasePublicConfig();
   const serviceKey = readEnv('SUPABASE_SERVICE_ROLE_KEY');
 
@@ -137,39 +141,59 @@ export function mapDbRoleToUiRole(
   return 'rider';
 }
 
-interface RawMembershipRow {
+interface MembershipRow {
   id: string;
   organization_id: string;
   role_id: string;
   organization_role_id: string | null;
   status: string;
-  organizations: {
-    id: string;
-    name: string;
-    slug: string;
-    is_active: boolean;
-    allow_brm: boolean;
-    authorization_status: string;
-  } | null;
-  roles: {
-    id: string;
-    code: string;
-  } | null;
-  organization_roles: {
-    id: string;
-    role_id: string;
-    is_active: boolean;
-    roles: {
-      code: string;
-    } | null;
-  } | null;
+}
+
+interface OrganizationRow {
+  id: string;
+  name: string;
+  slug: string;
+  is_active: boolean;
+  allow_brm: boolean;
+  authorization_status: string;
+}
+
+interface RoleRow {
+  id: string;
+  code: string;
+  name: string;
+}
+
+interface OrganizationRoleRow {
+  id: string;
+  organization_id: string;
+  role_id: string;
+  display_name: string;
+  is_active: boolean;
+}
+
+interface PermissionRow {
+  id: string;
+  code: string;
+}
+
+interface RolePermissionRow {
+  role_id: string;
+  permission_id: string;
+}
+
+interface OrgRolePermissionRow {
+  organization_id: string;
+  organization_role_id: string;
+  permission_id: string;
 }
 
 export async function resolveAuthenticatedContext(
   req: Request,
   explicitOrgId?: string,
+  adminClientOverride?: SupabaseClient,
 ): Promise<AuthenticatedContext> {
-  const admin = getSupabaseAdmin();
+  const admin = getSupabaseAdmin(adminClientOverride);
   const authHeader = String(req.headers.authorization || '');
   const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
@@ -189,38 +213,12 @@ export async function resolveAuthenticatedContext(
     user.email ||
     'Usuário RotaBrevet';
 
+  // Query base tables directly without PostgREST composite-FK resource embedding
+  // (avoids schema-cache errors on composite FKs such as fk_membership_org_role).
   const [membershipsRes, saasAdminRes, riderLinkRes] = await Promise.all([
     admin
       .from('memberships')
-      .select(
-        `
-        id,
-        organization_id,
-        role_id,
-        organization_role_id,
-        status,
-        organizations:organization_id (
-          id,
-          name,
-          slug,
-          is_active,
-          allow_brm,
-          authorization_status
-        ),
-        roles:role_id (
-          id,
-          code
-        ),
-        organization_roles:organization_role_id (
-          id,
-          role_id,
-          is_active,
-          roles:role_id (
-            code
-          )
-        )
-      `,
-      )
+      .select('id, organization_id, role_id, organization_role_id, status')
       .eq('user_id', user.id)
       .eq('status', 'active'),
     admin
@@ -237,91 +235,211 @@ export async function resolveAuthenticatedContext(
   ]);
 
   if (membershipsRes.error) {
-    throw new HttpError(500, `Falha ao verificar vínculos organizacionais: ${membershipsRes.error.message}`);
+    throw new HttpError(
+      500,
+      `Falha ao verificar vínculos organizacionais: ${membershipsRes.error.message}`,
+    );
+  }
+  if (saasAdminRes.error) {
+    throw new HttpError(
+      500,
+      `Falha ao verificar privilégios globais SaaS: ${saasAdminRes.error.message}`,
+    );
+  }
+  if (riderLinkRes.error) {
+    throw new HttpError(
+      500,
+      `Falha ao verificar vínculo de ciclista: ${riderLinkRes.error.message}`,
+    );
   }
 
   const isSaasAdmin = Boolean(saasAdminRes.data?.is_active);
-  const linkedRiderId = riderLinkRes.data?.rider_id ?? null;
+  const linkedRiderId = riderLinkRes.data?.rider_id ? String(riderLinkRes.data.rider_id) : null;
+  const rawMemberships = (membershipsRes.data || []) as MembershipRow[];
 
-  const rawRows = (membershipsRes.data || []) as unknown as RawMembershipRow[];
-  const activeRows = rawRows.filter(
-    (m) =>
-      m.organizations?.is_active === true &&
-      (!m.organization_role_id || m.organization_roles?.is_active === true),
-  );
+  let memberships: VerifiedMembership[] = [];
 
-  // Resolve permissions per active membership (respecting organization_role_permissions overrides)
-  const roleIds = Array.from(
-    new Set(
-      activeRows.map((m) => m.organization_roles?.role_id || m.role_id).filter(Boolean),
-    ),
-  );
-  const orgRoleIds = Array.from(
-    new Set(activeRows.map((m) => m.organization_role_id).filter((x): x is string => Boolean(x))),
-  );
+  if (rawMemberships.length > 0) {
+    const orgIds = Array.from(new Set(rawMemberships.map((m) => m.organization_id).filter(Boolean)));
+    const orgRoleIds = Array.from(
+      new Set(rawMemberships.map((m) => m.organization_role_id).filter((id): id is string => Boolean(id))),
+    );
+    const directRoleIds = Array.from(new Set(rawMemberships.map((m) => m.role_id).filter(Boolean)));
 
-  const [basePermsRes, orgPermsRes] = await Promise.all([
-    roleIds.length > 0
-      ? admin
-          .from('role_permissions')
-          .select('role_id, permissions:permission_id ( code )')
-          .in('role_id', roleIds)
-      : Promise.resolve({ data: [], error: null }),
-    orgRoleIds.length > 0
-      ? admin
-          .from('organization_role_permissions')
-          .select('organization_role_id, permissions:permission_id ( code )')
-          .in('organization_role_id', orgRoleIds)
-      : Promise.resolve({ data: [], error: null }),
-  ]);
+    const [orgsRes, orgRolesRes] = await Promise.all([
+      orgIds.length > 0
+        ? admin
+            .from('organizations')
+            .select('id, name, slug, is_active, allow_brm, authorization_status')
+            .in('id', orgIds)
+        : Promise.resolve({ data: [], error: null }),
+      orgRoleIds.length > 0
+        ? admin
+            .from('organization_roles')
+            .select('id, organization_id, role_id, display_name, is_active')
+            .in('id', orgRoleIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
 
-  const basePermMap = new Map<string, string[]>();
-  for (const row of (basePermsRes.data || []) as Array<{
-    role_id: string;
-    permissions: { code: string } | { code: string }[] | null;
-  }>) {
-    const code = Array.isArray(row.permissions) ? row.permissions[0]?.code : row.permissions?.code;
-    if (!code) continue;
-    const list = basePermMap.get(row.role_id) ?? [];
-    list.push(code);
-    basePermMap.set(row.role_id, list);
+    if (orgsRes.error) {
+      throw new HttpError(500, `Falha ao carregar organizações vinculadas: ${orgsRes.error.message}`);
+    }
+    if (orgRolesRes.error) {
+      throw new HttpError(
+        500,
+        `Falha ao carregar papéis organizacionais: ${orgRolesRes.error.message}`,
+      );
+    }
+
+    const orgMap = new Map(
+      ((orgsRes.data || []) as OrganizationRow[]).map((o) => [String(o.id), o]),
+    );
+    const orgRoleMap = new Map(
+      ((orgRolesRes.data || []) as OrganizationRoleRow[]).map((or) => [String(or.id), or]),
+    );
+
+    // Filter active memberships whose organization is active (and not suspended) and whose custom role (if set) is active and belongs to the same organization
+    const validRows = rawMemberships.filter((m) => {
+      const org = orgMap.get(String(m.organization_id));
+      if (!org || org.is_active !== true || org.authorization_status === 'suspended') {
+        return false;
+      }
+      if (m.organization_role_id) {
+        const orgRole = orgRoleMap.get(String(m.organization_role_id));
+        if (
+          !orgRole ||
+          orgRole.organization_id !== m.organization_id ||
+          orgRole.is_active !== true
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    if (validRows.length > 0) {
+      const allRoleIds = Array.from(
+        new Set([
+          ...directRoleIds,
+          ...validRows
+            .map((m) =>
+              m.organization_role_id
+                ? orgRoleMap.get(String(m.organization_role_id))?.role_id
+                : undefined,
+            )
+            .filter((id): id is string => Boolean(id)),
+        ]),
+      );
+      const validOrgRoleIds = Array.from(
+        new Set(
+          validRows
+            .map((m) => m.organization_role_id)
+            .filter((id): id is string => Boolean(id)),
+        ),
+      );
+
+      const [rolesRes, basePermsRes, orgPermsRes, permissionsCatalogRes] = await Promise.all([
+        allRoleIds.length > 0
+          ? admin.from('roles').select('id, code, name').in('id', allRoleIds)
+          : Promise.resolve({ data: [], error: null }),
+        allRoleIds.length > 0
+          ? admin
+              .from('role_permissions')
+              .select('role_id, permission_id')
+              .in('role_id', allRoleIds)
+          : Promise.resolve({ data: [], error: null }),
+        validOrgRoleIds.length > 0
+          ? admin
+              .from('organization_role_permissions')
+              .select('organization_id, organization_role_id, permission_id')
+              .in('organization_role_id', validOrgRoleIds)
+          : Promise.resolve({ data: [], error: null }),
+        admin.from('permissions').select('id, code'),
+      ]);
+
+      if (rolesRes.error) {
+        throw new HttpError(500, `Falha ao carregar catálogo de papéis: ${rolesRes.error.message}`);
+      }
+      if (basePermsRes.error) {
+        throw new HttpError(500, `Falha ao carregar permissões base: ${basePermsRes.error.message}`);
+      }
+      if (orgPermsRes.error) {
+        throw new HttpError(
+          500,
+          `Falha ao carregar permissões customizadas da organização: ${orgPermsRes.error.message}`,
+        );
+      }
+      if (permissionsCatalogRes.error) {
+        throw new HttpError(
+          500,
+          `Falha ao carregar catálogo de permissões: ${permissionsCatalogRes.error.message}`,
+        );
+      }
+
+      const roleMap = new Map(
+        ((rolesRes.data || []) as RoleRow[]).map((r) => [String(r.id), r]),
+      );
+      const permCodeById = new Map(
+        ((permissionsCatalogRes.data || []) as PermissionRow[]).map((p) => [
+          String(p.id),
+          String(p.code),
+        ]),
+      );
+
+      const basePermMap = new Map<string, string[]>();
+      for (const row of (basePermsRes.data || []) as RolePermissionRow[]) {
+        const code = permCodeById.get(String(row.permission_id));
+        if (!code) continue;
+        const list = basePermMap.get(String(row.role_id)) ?? [];
+        list.push(code);
+        basePermMap.set(String(row.role_id), list);
+      }
+
+      const orgPermMap = new Map<string, string[]>();
+      for (const row of (orgPermsRes.data || []) as OrgRolePermissionRow[]) {
+        const code = permCodeById.get(String(row.permission_id));
+        if (!code) continue;
+        const key = `${row.organization_id}:${row.organization_role_id}`;
+        const list = orgPermMap.get(key) ?? [];
+        list.push(code);
+        orgPermMap.set(key, list);
+      }
+
+      memberships = validRows.map((m) => {
+        const org = orgMap.get(String(m.organization_id))!;
+        const orgRole = m.organization_role_id
+          ? orgRoleMap.get(String(m.organization_role_id))
+          : undefined;
+        const effectiveRoleId = orgRole?.role_id || m.role_id;
+        const roleRow = roleMap.get(String(effectiveRoleId));
+        const roleCode = roleRow?.code || 'auditor';
+        const roleDisplayName = orgRole?.display_name || roleRow?.name || roleCode;
+
+        const overrideKey = m.organization_role_id
+          ? `${m.organization_id}:${m.organization_role_id}`
+          : '';
+        const overridePerms = overrideKey ? orgPermMap.get(overrideKey) : undefined;
+        const hasCustomOverride = Boolean(overridePerms && overridePerms.length > 0);
+        const perms = Array.from(
+          new Set(hasCustomOverride ? overridePerms! : (basePermMap.get(String(effectiveRoleId)) ?? [])),
+        );
+
+        return {
+          membershipId: String(m.id),
+          organizationId: String(m.organization_id),
+          organizationName: org.name || 'Organização',
+          organizationSlug: org.slug || '',
+          roleCode,
+          roleDisplayName,
+          organizationRoleId: m.organization_role_id ? String(m.organization_role_id) : null,
+          uiRole: mapDbRoleToUiRole(roleCode, isSaasAdmin),
+          permissions: perms,
+          allowBrm: Boolean(org.allow_brm),
+          authorizationStatus: org.authorization_status || 'amateur_only',
+        };
+      });
+    }
   }
-
-  const orgPermMap = new Map<string, string[]>();
-  for (const row of (orgPermsRes.data || []) as Array<{
-    organization_role_id: string;
-    permissions: { code: string } | { code: string }[] | null;
-  }>) {
-    const code = Array.isArray(row.permissions) ? row.permissions[0]?.code : row.permissions?.code;
-    if (!code) continue;
-    const list = orgPermMap.get(row.organization_role_id) ?? [];
-    list.push(code);
-    orgPermMap.set(row.organization_role_id, list);
-  }
-
-  const memberships: VerifiedMembership[] = activeRows.map((m) => {
-    const effectiveRoleId = m.organization_roles?.role_id || m.role_id;
-    const roleCode = m.organization_roles?.roles?.code || m.roles?.code || 'auditor';
-    const hasCustomOverride =
-      m.organization_role_id !== null &&
-      orgPermMap.has(m.organization_role_id) &&
-      (orgPermMap.get(m.organization_role_id)?.length ?? 0) > 0;
-    const perms = hasCustomOverride
-      ? (orgPermMap.get(m.organization_role_id!) ?? [])
-      : (basePermMap.get(effectiveRoleId) ?? []);
-
-    return {
-      membershipId: m.id,
-      organizationId: m.organization_id,
-      organizationName: m.organizations?.name || 'Organização',
-      organizationSlug: m.organizations?.slug || '',
-      roleCode,
-      uiRole: mapDbRoleToUiRole(roleCode, isSaasAdmin),
-      permissions: perms,
-      allowBrm: Boolean(m.organizations?.allow_brm),
-      authorizationStatus: m.organizations?.authorization_status || 'amateur_only',
-    };
-  });
 
   const requestedOrg =
     explicitOrgId ||

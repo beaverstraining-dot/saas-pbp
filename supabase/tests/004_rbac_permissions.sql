@@ -170,7 +170,70 @@ BEGIN
   END;
   IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.5: Permitiu inconsistência entre role_id e organization_role_id.'; END IF;
 
-  RAISE NOTICE 'PASSOU 004: Permissões RBAC base, overrides customizados, anti-spoofing e consistência validados.';
+  -- 6. Organização suspensa revoga permissões mesmo com membership ativa
+  UPDATE public.organizations SET authorization_status = 'suspended' WHERE id = v_org;
+  EXECUTE 'SET LOCAL ROLE authenticated';
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_results::text, 'role', 'authenticated')::text, true);
+  IF private.has_org_permission(v_org, 'result.review') THEN
+    RAISE EXCEPTION 'FALHA 004.6: Organização suspensa manteve permissão RBAC ativa.';
+  END IF;
+  EXECUTE 'RESET ROLE';
+  UPDATE public.organizations SET authorization_status = 'authorized_brm' WHERE id = v_org;
+
+  -- 7. Usuário comum não pode se auto-promover em saas_platform_admins
+  EXECUTE 'SET LOCAL ROLE authenticated';
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_auditor::text, 'role', 'authenticated')::text, true);
+  v_blocked := FALSE;
+  BEGIN
+    INSERT INTO public.saas_platform_admins (user_id, is_active, reason)
+    VALUES (v_user_auditor, TRUE, 'Auto-promoção indevida');
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.7: Usuário comum conseguiu inserir em saas_platform_admins.'; END IF;
+  IF private.is_saas_admin() THEN RAISE EXCEPTION 'FALHA 004.7b: private.is_saas_admin() retornou TRUE para não-admin.'; END IF;
+
+  -- 8. Superadmin ativo é reconhecido; revogação controlada funciona e DELETE físico é proibido
+  EXECUTE 'RESET ROLE';
+  INSERT INTO public.saas_platform_admins (user_id, is_active, granted_by, reason)
+  VALUES
+    (v_user_results, TRUE, v_user_results, 'Superadmin de teste RBAC 1'),
+    (v_user_fiscal, TRUE, v_user_results, 'Superadmin de teste RBAC 2')
+  ON CONFLICT (user_id) DO UPDATE SET is_active = TRUE, reason = EXCLUDED.reason;
+
+  EXECUTE 'SET LOCAL ROLE authenticated';
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', v_user_results::text, 'role', 'authenticated')::text, true);
+  IF NOT private.is_saas_admin() THEN
+    RAISE EXCEPTION 'FALHA 004.8: private.is_saas_admin() deveria retornar TRUE para superadmin ativo.';
+  END IF;
+
+  -- Superadmin pode revogar outro superadmin secundário
+  UPDATE public.saas_platform_admins
+  SET is_active = FALSE, reason = 'Revogação controlada em teste RBAC'
+  WHERE user_id = v_user_fiscal;
+
+  -- Superadmin NÃO pode revogar a si próprio
+  v_blocked := FALSE;
+  BEGIN
+    UPDATE public.saas_platform_admins
+    SET is_active = FALSE, reason = 'Tentativa de auto-revogação'
+    WHERE user_id = v_user_results;
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.9: Superadmin conseguiu revogar a si mesmo.'; END IF;
+
+  -- Remoção física de saas_platform_admins é proibida
+  EXECUTE 'RESET ROLE';
+  v_blocked := FALSE;
+  BEGIN
+    DELETE FROM public.saas_platform_admins WHERE user_id = v_user_fiscal;
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_blocked := TRUE;
+  END;
+  IF NOT v_blocked THEN RAISE EXCEPTION 'FALHA 004.10: Permitiu exclusão física em saas_platform_admins.'; END IF;
+
+  RAISE NOTICE 'PASSOU 004: Permissões RBAC base, overrides customizados, suspensão, superadmin e anti-spoofing validados.';
 END
 $$;
 

@@ -2,14 +2,23 @@ import React, { useState } from 'react';
 import { BookOpen, Building2, History, Plus } from 'lucide-react';
 import type { ApiSession, BootstrapData } from '../lib/api.ts';
 import { apiRequest } from '../lib/api.ts';
+import { SaasAdminPanel } from './SaasAdminPanel.tsx';
 
 interface Props {
   data: BootstrapData;
   session: ApiSession;
+  isSaasAdmin?: boolean;
+  currentUserId?: string;
   onRefresh: () => Promise<void>;
 }
 
-export const GovernanceRulesView: React.FC<Props> = ({ data, session, onRefresh }) => {
+export const GovernanceRulesView: React.FC<Props> = ({
+  data,
+  session,
+  isSaasAdmin = false,
+  currentUserId = '',
+  onRefresh,
+}) => {
   const [authorityName, setAuthorityName] = useState<'ACP' | 'Randonneurs Brasil' | 'Organização Local'>('ACP');
   const [scope, setScope] = useState<'BRM' | 'PBP' | 'Super Randonneur' | 'Amador'>('BRM');
   const [versionLabel, setVersionLabel] = useState('ACP-BRM-2027-v2');
@@ -50,6 +59,14 @@ export const GovernanceRulesView: React.FC<Props> = ({ data, session, onRefresh 
 
   return (
     <div className="space-y-8">
+      {isSaasAdmin && (
+        <SaasAdminPanel
+          session={session}
+          currentUserId={currentUserId}
+          onGlobalChange={onRefresh}
+        />
+      )}
+
       {/* Multi-Organization / Tenant Registry */}
       <section className="border border-slate-200 bg-white rounded-xl overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center gap-2">
@@ -135,96 +152,111 @@ export const GovernanceRulesView: React.FC<Props> = ({ data, session, onRefresh 
           </div>
         </div>
 
-        <form
-          onSubmit={handlePublishRule}
-          className="border border-slate-200 bg-white rounded-xl p-6 space-y-4"
-        >
-          <h4 className="text-sm font-semibold text-slate-900">
-            Publicar Nova Versão de Regra sem Alterar Eventos Históricos (US-07)
-          </h4>
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Entidade</label>
-              <select
-                value={authorityName}
-                onChange={(e) =>
-                  setAuthorityName(e.target.value as 'ACP' | 'Randonneurs Brasil' | 'Organização Local')
-                }
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+        {isSaasAdmin ? (
+          <form
+            onSubmit={handlePublishRule}
+            className="border border-slate-200 bg-white rounded-xl p-6 space-y-4"
+          >
+            <h4 className="text-sm font-semibold text-slate-900">
+              Publicar Nova Versão de Regra sem Alterar Eventos Históricos (US-07)
+            </h4>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Entidade</label>
+                <select
+                  value={authorityName}
+                  onChange={(e) =>
+                    setAuthorityName(
+                      e.target.value as 'ACP' | 'Randonneurs Brasil' | 'Organização Local',
+                    )
+                  }
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="ACP">ACP</option>
+                  <option value="Randonneurs Brasil">Randonneurs Brasil</option>
+                  <option value="Organização Local">Organização Local</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Escopo</label>
+                <select
+                  value={scope}
+                  onChange={(e) =>
+                    setScope(e.target.value as 'BRM' | 'PBP' | 'Super Randonneur' | 'Amador')
+                  }
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="BRM">BRM</option>
+                  <option value="PBP">PBP</option>
+                  <option value="Super Randonneur">Super Randonneur</option>
+                  <option value="Amador">Amador</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Código da versão
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={versionLabel}
+                  onChange={(e) => setVersionLabel(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Vigência a partir
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={effectiveFrom}
+                  onChange={(e) => setEffectiveFrom(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  URL / Documento fonte
+                </label>
+                <input
+                  type="url"
+                  value={sourceUrl}
+                  onChange={(e) => setSourceUrl(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Notas normativas
+                </label>
+                <input
+                  type="text"
+                  value={formulaNotes}
+                  onChange={(e) => setFormulaNotes(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+            <div className="flex items-center justify-between pt-2">
+              {msg ? <span className="text-xs text-emerald-700 font-medium">{msg}</span> : <span />}
+              <button
+                type="submit"
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-blue-700 text-white rounded-lg hover:bg-blue-800 cursor-pointer"
               >
-                <option value="ACP">ACP</option>
-                <option value="Randonneurs Brasil">Randonneurs Brasil</option>
-                <option value="Organização Local">Organização Local</option>
-              </select>
+                <Plus className="w-3.5 h-3.5" />
+                <span>Publicar Versão</span>
+              </button>
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Escopo</label>
-              <select
-                value={scope}
-                onChange={(e) =>
-                  setScope(e.target.value as 'BRM' | 'PBP' | 'Super Randonneur' | 'Amador')
-                }
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-              >
-                <option value="BRM">BRM</option>
-                <option value="PBP">PBP</option>
-                <option value="Super Randonneur">Super Randonneur</option>
-                <option value="Amador">Amador</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Código da versão
-              </label>
-              <input
-                type="text"
-                required
-                value={versionLabel}
-                onChange={(e) => setVersionLabel(e.target.value)}
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Vigência a partir</label>
-              <input
-                type="date"
-                required
-                value={effectiveFrom}
-                onChange={(e) => setEffectiveFrom(e.target.value)}
-                className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">URL / Documento fonte</label>
-              <input
-                type="url"
-                value={sourceUrl}
-                onChange={(e) => setSourceUrl(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">Notas normativas</label>
-              <input
-                type="text"
-                value={formulaNotes}
-                onChange={(e) => setFormulaNotes(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-              />
-            </div>
+          </form>
+        ) : (
+          <div className="border border-slate-200 bg-white rounded-xl p-4 text-xs text-slate-600">
+            A publicação de novas versões normativas globais é exclusiva de administradores da
+            plataforma SaaS.
           </div>
-          <div className="flex items-center justify-between pt-2">
-            {msg ? <span className="text-xs text-emerald-700 font-medium">{msg}</span> : <span />}
-            <button
-              type="submit"
-              disabled={saving}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-blue-700 text-white rounded-lg hover:bg-blue-800 cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Publicar Versão</span>
-            </button>
-          </div>
-        </form>
+        )}
       </section>
 
       {/* Immutable Audit Trail (RF-025) */}

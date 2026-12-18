@@ -17,9 +17,13 @@ function readSqlFiles(dir: string): Array<{ name: string; content: string }> {
     }));
 }
 
-test('migrations: 13 ordered migrations exist and every public table has RLS enabled', () => {
+test('migrations: 14 ordered migrations exist, 20261218000100 is present, and every public table has RLS enabled', () => {
   const migrations = readSqlFiles(migrationsDir);
-  assert.equal(migrations.length, 13);
+  assert.equal(migrations.length, 14);
+  assert.equal(
+    migrations[migrations.length - 1].name,
+    '20261218000100_superadmin_rbac_admin_panel.sql',
+  );
 
   const createdTables = new Set<string>();
   const rlsEnabledTables = new Set<string>();
@@ -45,6 +49,16 @@ test('migrations: 13 ordered migrations exist and every public table has RLS ena
       `Table public.${table} must have ENABLE ROW LEVEL SECURITY in migrations`,
     );
   }
+
+  const latestSql = migrations[migrations.length - 1].content;
+  assert.ok(latestSql.includes('beaverstraining@gmail.com'));
+  assert.ok(latestSql.includes('private.guard_saas_admin_mutation()'));
+  assert.ok(latestSql.includes("authorization_status <> 'suspended'"));
+  assert.ok(latestSql.includes("NOTIFY pgrst, 'reload schema'"));
+
+  const rbacSqlTest = fs.readFileSync(path.join(testsDir, '004_rbac_permissions.sql'), 'utf8');
+  assert.ok(rbacSqlTest.includes('saas_platform_admins'));
+  assert.ok(rbacSqlTest.includes("authorization_status = 'suspended'"));
 });
 
 test('migrations: no unsafe jsonb_populate_record triggers on PostGIS tables and no wrong gpx bucket names', () => {

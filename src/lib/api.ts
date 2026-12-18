@@ -50,6 +50,8 @@ export interface VerifiedMembershipSummary {
   organizationName: string;
   organizationSlug: string;
   roleCode: string;
+  roleDisplayName?: string;
+  organizationRoleId?: string | null;
   uiRole: UserRole;
   permissions: string[];
   allowBrm: boolean;
@@ -68,6 +70,145 @@ export interface AuthMeResponse {
   activeOrganizationId: string | null;
   effectiveRole: UserRole;
   permissions: string[];
+}
+
+export interface AdminOverviewResponse {
+  organizations: {
+    total: number;
+    active: number;
+    inactive: number;
+    suspended: number;
+    authorizedBrm: number;
+    amateurOnly: number;
+    pendingValidation: number;
+  };
+  users: {
+    totalAuthUsers: number;
+    confirmedAuthUsers: number;
+    unconfirmedAuthUsers: number;
+  };
+  memberships: {
+    total: number;
+    active: number;
+    suspended: number;
+    revoked: number;
+    invited: number;
+  };
+  saasAdmins: {
+    total: number;
+    active: number;
+    founderEmail: string;
+    founderConfigured: boolean;
+  };
+  events: {
+    total: number;
+    published: number;
+    inOperation: number;
+    closed: number;
+  };
+  riders: {
+    total: number;
+  };
+}
+
+export interface AdminOrgMemberSummary {
+  membershipId: string;
+  userId: string;
+  email: string;
+  fullName: string;
+  roleId: string;
+  roleCode: string;
+  roleName: string;
+  organizationRoleId: string | null;
+  organizationRoleName: string | null;
+  status: string;
+  createdAt: string;
+}
+
+export interface AdminOrganizationSummary {
+  id: string;
+  slug: string;
+  name: string;
+  legalName: string | null;
+  cityState: string;
+  acpCode: string | null;
+  authorizationStatus: string;
+  sanctionEntity: string;
+  sanctionReference: string;
+  allowBrm: boolean;
+  allowAmateur: boolean;
+  contactEmail: string;
+  isActive: boolean;
+  createdAt: string;
+  eventCount: number;
+  closedEventCount: number;
+  memberCount: number;
+  activeMemberCount: number;
+  members: AdminOrgMemberSummary[];
+}
+
+export interface AdminOrganizationsResponse {
+  organizations: AdminOrganizationSummary[];
+  roles: Array<{ id: string; code: string; name: string }>;
+  organizationRoles: Array<{
+    id: string;
+    organizationId: string;
+    roleId: string;
+    displayName: string;
+    isActive: boolean;
+  }>;
+}
+
+export interface AdminUserMembershipSummary {
+  membershipId: string;
+  organizationId: string;
+  organizationName: string;
+  roleId: string;
+  roleCode: string;
+  roleName: string;
+  organizationRoleId: string | null;
+  organizationRoleName: string | null;
+  status: string;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  fullName: string;
+  isConfirmed: boolean;
+  emailConfirmedAt: string | null;
+  createdAt: string | null;
+  lastSignInAt: string | null;
+  isSaasAdmin: boolean;
+  memberships: AdminUserMembershipSummary[];
+}
+
+export interface AdminUsersResponse {
+  users: AdminUserSummary[];
+  pagination: {
+    page: number;
+    perPage: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
+export interface AdminSaasAdminSummary {
+  userId: string;
+  email: string;
+  fullName: string;
+  isActive: boolean;
+  isPrimaryFounder: boolean;
+  grantedBy: string | null;
+  grantedByEmail: string | null;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminSaasAdminsResponse {
+  admins: AdminSaasAdminSummary[];
+  founderEmail: string;
 }
 
 export interface ApiSession {

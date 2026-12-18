@@ -49,6 +49,7 @@ import type {
   Tenant,
   UserRole,
 } from './src/shared/types.ts';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   assertOrgPermission,
   assertPermission,
@@ -60,10 +61,12 @@ import {
 } from './src/server/supabase.ts';
 
 const PORT = Number(process.env.PORT || 3000);
+const FOUNDER_SUPERADMIN_EMAIL = 'beaverstraining@gmail.com';
 
 export interface CreateAppOptions {
   enableStaticFallback?: boolean;
   distDir?: string;
+  adminClientOverride?: SupabaseClient;
 }
 
 export function isVercelRuntime(): boolean {
@@ -200,6 +203,7 @@ function coordsFromGeoJsonGeometry(geom: unknown): RouteCoordinate[] {
 async function resolveRoutePreviewPoints(
   rvRow: Record<string, unknown>,
   fileRow: Record<string, unknown> | null,
+  adminClientOverride?: SupabaseClient,
 ): Promise<RouteCoordinate[]> {
   if (fileRow) {
     const cacheKey = `${fileRow.id}:${fileRow.sha256_checksum}`;
@@ -207,7 +211,7 @@ async function resolveRoutePreviewPoints(
     if (cached) return cached;
 
     try {
-      const admin = getSupabaseAdmin();
+      const admin = getSupabaseAdmin(adminClientOverride);
       const { data: blob, error } = await admin.storage
         .from(String(fileRow.storage_bucket))
         .download(String(fileRow.storage_object_path));
@@ -226,14 +230,18 @@ async function resolveRoutePreviewPoints(
   return coordsFromGeoJsonGeometry(rvRow.route_geometry);
 }
 
-async function resolveCsvPayload(subRow: Record<string, unknown>, fileRow: Record<string, unknown> | null): Promise<string> {
+async function resolveCsvPayload(
+  _subRow: Record<string, unknown>,
+  fileRow: Record<string, unknown> | null,
+  adminClientOverride?: SupabaseClient,
+): Promise<string> {
   if (!fileRow) return '';
   const cacheKey = `${fileRow.id}:${fileRow.sha256_checksum}`;
   const cached = csvPayloadCache.get(cacheKey);
   if (cached) return cached;
 
   try {
-    const admin = getSupabaseAdmin();
+    const admin = getSupabaseAdmin(adminClientOverride);
     const { data: blob, error } = await admin.storage
       .from(String(fileRow.storage_bucket))
       .download(String(fileRow.storage_object_path));
@@ -257,8 +265,9 @@ async function insertAuditLog(params: {
   reason: string;
   beforeSummary?: Record<string, unknown> | string;
   afterSummary?: Record<string, unknown> | string;
+  adminClientOverride?: SupabaseClient;
 }): Promise<void> {
-  const admin = getSupabaseAdmin();
+  const admin = getSupabaseAdmin(params.adminClientOverride);
   const { error } = await admin.from('audit_logs').insert({
     organization_id: params.organizationId,
     actor_user_id: params.ctx.userId,
@@ -359,8 +368,8 @@ async function ensureActiveDevice(
   return String(created.id);
 }
 
-async function loadRuleVersions(): Promise<RuleVersion[]> {
-  const admin = getSupabaseAdmin();
+async function loadRuleVersions(adminClientOverride?: SupabaseClient): Promise<RuleVersion[]> {
+  const admin = getSupabaseAdmin(adminClientOverride);
   const [setsRes, versionsRes, paramsRes] = await Promise.all([
     admin.from('rule_sets').select('*'),
     admin.from('rule_versions').select('*').order('published_at', { ascending: false }),
@@ -391,8 +400,11 @@ async function loadRuleVersions(): Promise<RuleVersion[]> {
   );
 }
 
-async function loadQualificationConfig(editionCode: string): Promise<QualificationEditionConfig | undefined> {
-  const admin = getSupabaseAdmin();
+async function loadQualificationConfig(
+  editionCode: string,
+  adminClientOverride?: SupabaseClient,
+): Promise<QualificationEditionConfig | undefined> {
+  const admin = getSupabaseAdmin(adminClientOverride);
   const { data: edition } = await admin
     .from('qualification_editions')
     .select('*')
@@ -433,20 +445,26 @@ async function loadQualificationConfig(editionCode: string): Promise<Qualificati
   };
 }
 
-async function loadMappedEventsAndResultsForQualification(riderId: string) {
-  const admin = getSupabaseAdmin();
-  const [eventsRes, resVersionsRes, regsRes, ridersRes, homConfRes] = await Promise.all([
-    admin.from('events').select('*, event_authorizations(*)').order('date_local', { ascending: false }),
+async function loadMappedEventsAndResultsForQualification(
+  riderId: string,
+  adminClientOverride?: SupabaseClient,
+) {
+  const admin = getSupabaseAdmin(adminClientOverride);
+  const [eventsRes, eventAuthsRes, resVersionsRes, regsRes, ridersRes, homConfRes] = await Promise.all([
+    admin.from('events').select('*').order('date_local', { ascending: false }),
+    admin.from('event_authorizations').select('*'),
     admin.from('result_versions').select('*').eq('rider_id', riderId).eq('is_current', true),
     admin.from('registrations').select('id, event_id, rider_id, bib_number, category').eq('rider_id', riderId),
     admin.from('riders').select('id, full_name').eq('id', riderId).maybeSingle(),
     admin.from('homologation_confirmations').select('*').eq('rider_id', riderId),
   ]);
 
+  const authByEvent = new Map(
+    ((eventAuthsRes.data || []) as Array<Record<string, unknown>>).map((a) => [String(a.event_id), a]),
+  );
+
   const events: CyclingEvent[] = (eventsRes.data || []).map((ev) => {
-    const auths = Array.isArray(ev.event_authorizations)
-      ? ev.event_authorizations[0]
-      : ev.event_authorizations;
+    const auths = authByEvent.get(String(ev.id));
     return {
       id: String(ev.id),
       tenantId: String(ev.organization_id),
@@ -534,6 +552,52 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
+  const getAdmin = () => getSupabaseAdmin(options.adminClientOverride);
+  const resolveCtx = (req: Request, explicitOrgId?: string) =>
+    resolveAuthenticatedContext(req, explicitOrgId, options.adminClientOverride);
+
+  function assertSaasSuperadmin(ctx: AuthenticatedContext): void {
+    if (!ctx.isSaasAdmin) {
+      throw new HttpError(
+        403,
+        'Acesso restrito a administradores globais ativos do RotaBrevet SaaS.',
+      );
+    }
+  }
+
+  async function listAllAuthUsers(admin: SupabaseClient) {
+    const users: Array<{
+      id: string;
+      email?: string;
+      user_metadata?: Record<string, unknown>;
+      created_at?: string;
+      last_sign_in_at?: string | null;
+      email_confirmed_at?: string | null;
+    }> = [];
+    let page = 1;
+    const perPage = 200;
+    while (page <= 20) {
+      const { data, error } = await admin.auth.admin.listUsers({ page, perPage });
+      if (error) {
+        throw new HttpError(500, `Falha ao listar contas Supabase Auth: ${error.message}`);
+      }
+      const batch = data?.users || [];
+      users.push(...batch);
+      if (batch.length < perPage) break;
+      page += 1;
+    }
+    return users;
+  }
+
+  function formatAuthUserName(u: { email?: string; user_metadata?: Record<string, unknown> }): string {
+    return (
+      (typeof u.user_metadata?.full_name === 'string' && u.user_metadata.full_name.trim()) ||
+      (typeof u.user_metadata?.name === 'string' && u.user_metadata.name.trim()) ||
+      u.email ||
+      'Usuário'
+    );
+  }
+
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     if (req.path === '/api' || req.path.startsWith('/api/')) {
@@ -566,7 +630,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Verified authenticated session & RBAC memberships (never derived from client headers)
   app.get('/api/auth/me', async (req, res) => {
     try {
-      const ctx = await resolveAuthenticatedContext(req);
+      const ctx = await resolveCtx(req);
       res.json({
         user: {
           id: ctx.userId,
@@ -737,22 +801,40 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Bootstrap state strictly scoped to verified JWT identity, membership, and permissions
   app.get('/api/bootstrap', async (req, res) => {
     try {
-      const ctx = await resolveAuthenticatedContext(req);
-      const admin = getSupabaseAdmin();
+      const ctx = await resolveCtx(req);
+      const admin = getAdmin();
       const requestedRiderId =
         typeof req.query.riderId === 'string' && req.query.riderId.trim()
           ? req.query.riderId.trim()
           : null;
 
-      // 1. Organizations (active member orgs + orgs with public events, or all if saas_admin)
-      const [orgsRes, ruleVersions, eventsRawRes] = await Promise.all([
-        admin.from('organizations').select('*').eq('is_active', true).order('name'),
-        loadRuleVersions(),
-        admin.from('events').select('*, event_authorizations(*)').order('date_local', { ascending: false }),
+      // 1. Organizations (active non-suspended orgs for standard users, all orgs for saas_admin)
+      const orgsQuery = ctx.isSaasAdmin
+        ? admin.from('organizations').select('*').order('name')
+        : admin
+            .from('organizations')
+            .select('*')
+            .eq('is_active', true)
+            .neq('authorization_status', 'suspended')
+            .order('name');
+
+      const [orgsRes, ruleVersions, eventsRawRes, eventAuthsRawRes] = await Promise.all([
+        orgsQuery,
+        loadRuleVersions(options.adminClientOverride),
+        admin.from('events').select('*').order('date_local', { ascending: false }),
+        admin.from('event_authorizations').select('*'),
       ]);
 
       if (orgsRes.error) throw new HttpError(500, orgsRes.error.message);
       if (eventsRawRes.error) throw new HttpError(500, eventsRawRes.error.message);
+      if (eventAuthsRawRes.error) throw new HttpError(500, eventAuthsRawRes.error.message);
+
+      const authByEventId = new Map(
+        ((eventAuthsRawRes.data || []) as Array<Record<string, unknown>>).map((a) => [
+          String(a.event_id),
+          a,
+        ]),
+      );
 
       const allEventsRaw = eventsRawRes.data || [];
       const memberOrgIds = new Set(ctx.memberships.map((m) => m.organizationId));
@@ -794,9 +876,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         }));
 
       const events: CyclingEvent[] = visibleEventsRaw.map((ev) => {
-        const auths = Array.isArray(ev.event_authorizations)
-          ? ev.event_authorizations[0]
-          : ev.event_authorizations;
+        const auths = authByEventId.get(String(ev.id));
         const rawSanction = auths?.sanction_status || (ev.context === 'brm' ? 'pending' : 'amateur_local');
         const sanctionStatus =
           rawSanction === 'verified_official'
@@ -827,10 +907,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
         };
       });
 
-      // Fetch event-scoped collections only for visibleEventIds
+      // Fetch event-scoped collections directly (no composite-FK PostgREST nested embeds)
       const [
         routesRes,
         controlsRes,
+        controlWindowsRes,
         regsRes,
         checkinsRes,
         startsRes,
@@ -848,14 +929,15 @@ export function createApp(options: CreateAppOptions = {}): Express {
         ? await Promise.all([
             admin
               .from('route_versions')
-              .select('*, files:gpx_file_id(*)')
+              .select('*')
               .in('event_id', visibleEventIds)
               .order('version_number', { ascending: false }),
             admin
               .from('controls')
-              .select('*, control_windows(*)')
+              .select('*')
               .in('event_id', visibleEventIds)
               .order('order_index', { ascending: true }),
+            admin.from('control_windows').select('*').in('event_id', visibleEventIds),
             admin.from('registrations').select('*').in('event_id', visibleEventIds),
             admin.from('checkins').select('*').in('event_id', visibleEventIds),
             admin.from('start_records').select('*').in('event_id', visibleEventIds),
@@ -886,7 +968,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
               .order('reviewed_at_utc', { ascending: false }),
             admin
               .from('homologation_submissions')
-              .select('*, files:export_file_id(*)')
+              .select('*')
               .in('event_id', visibleEventIds)
               .order('exported_at_utc', { ascending: false }),
             admin.from('homologation_confirmations').select('*').in('event_id', visibleEventIds),
@@ -904,7 +986,33 @@ export function createApp(options: CreateAppOptions = {}): Express {
                   .eq('is_active', true)
               : Promise.resolve({ data: [], error: null }),
           ])
-        : Array.from({ length: 15 }, () => ({ data: [], error: null }));
+        : Array.from({ length: 16 }, () => ({ data: [], error: null }));
+
+      const relatedFileIds = Array.from(
+        new Set([
+          ...(routesRes.data || [])
+            .map((rv: Record<string, unknown>) => rv.gpx_file_id)
+            .filter((x): x is string => Boolean(x)),
+          ...(homSubsRes.data || [])
+            .map((sub: Record<string, unknown>) => sub.export_file_id)
+            .filter((x): x is string => Boolean(x)),
+        ]),
+      );
+
+      const filesRes =
+        relatedFileIds.length > 0
+          ? await admin.from('files').select('*').in('id', relatedFileIds)
+          : { data: [], error: null };
+      const fileById = new Map(
+        ((filesRes.data || []) as Array<Record<string, unknown>>).map((f) => [String(f.id), f]),
+      );
+
+      const windowByControlId = new Map(
+        ((controlWindowsRes.data || []) as Array<Record<string, unknown>>).map((w) => [
+          String(w.control_id),
+          w,
+        ]),
+      );
 
       const assignedControlIds = new Set(
         (controlAssignmentsRes.data || []).map((ca: Record<string, unknown>) => String(ca.control_id)),
@@ -929,9 +1037,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
       const visibleControlIdSet = new Set(visibleControlsRaw.map((c: Record<string, unknown>) => String(c.id)));
 
       const controls: ControlPoint[] = visibleControlsRaw.map((c: Record<string, unknown>) => {
-        const win = Array.isArray(c.control_windows)
-          ? (c.control_windows[0] as Record<string, unknown> | undefined)
-          : (c.control_windows as Record<string, unknown> | null);
+        const win = windowByControlId.get(String(c.id)) ?? null;
         return {
           id: String(c.id),
           eventId: String(c.event_id),
@@ -951,10 +1057,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
       const routeVersions: RouteVersion[] = await Promise.all(
         (routesRes.data || []).map(async (rv: Record<string, unknown>) => {
-          const fileRow = Array.isArray(rv.files)
-            ? (rv.files[0] as Record<string, unknown> | undefined) ?? null
-            : (rv.files as Record<string, unknown> | null);
-          const previewPoints = await resolveRoutePreviewPoints(rv, fileRow);
+          const fileRow = rv.gpx_file_id ? (fileById.get(String(rv.gpx_file_id)) ?? null) : null;
+          const previewPoints = await resolveRoutePreviewPoints(
+            rv,
+            fileRow,
+            options.adminClientOverride,
+          );
           return {
             id: String(rv.id),
             eventId: String(rv.event_id),
@@ -1012,7 +1120,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
             .select('rider_id')
             .eq('organization_id', ctx.activeOrganizationId),
           regRiderIds.size > 0
-            ? admin.from('riders').select('*, rider_emergency_contacts(*)').in('id', Array.from(regRiderIds))
+            ? admin.from('riders').select('*').in('id', Array.from(regRiderIds))
             : Promise.resolve({ data: [], error: null }),
         ]);
         const extraIds = (orgRidersLink.data || [])
@@ -1020,37 +1128,49 @@ export function createApp(options: CreateAppOptions = {}): Express {
           .filter((id) => !regRiderIds.has(id));
         const extraRes =
           extraIds.length > 0
-            ? await admin.from('riders').select('*, rider_emergency_contacts(*)').in('id', extraIds)
+            ? await admin.from('riders').select('*').in('id', extraIds)
             : { data: [] };
         ridersRaw = [...(regRidersQuery.data || []), ...(extraRes.data || [])] as Array<
           Record<string, unknown>
         >;
       } else if (ctx.isSaasAdmin) {
-        const { data: someRiders } = await admin
-          .from('riders')
-          .select('*, rider_emergency_contacts(*)')
-          .limit(50);
+        const { data: someRiders } = await admin.from('riders').select('*').limit(50);
         ridersRaw = (someRiders || []) as Array<Record<string, unknown>>;
       } else if (ctx.linkedRiderId) {
         const { data: selfRider } = await admin
           .from('riders')
-          .select('*, rider_emergency_contacts(*)')
+          .select('*')
           .eq('id', ctx.linkedRiderId)
           .maybeSingle();
         if (selfRider) ridersRaw = [selfRider as Record<string, unknown>];
       }
 
       const canSeeEmergency = ctx.permissions.has('rider.read_emergency');
+      const allowedEmergencyRiderIds = ridersRaw
+        .map((r) => String(r.id))
+        .filter((rid) => canSeeEmergency || (ctx.linkedRiderId && rid === ctx.linkedRiderId));
+
+      const ecRes =
+        allowedEmergencyRiderIds.length > 0
+          ? await admin
+              .from('rider_emergency_contacts')
+              .select('*')
+              .in('rider_id', allowedEmergencyRiderIds)
+          : { data: [], error: null };
+
+      const ecByRiderId = new Map<string, Record<string, unknown>>();
+      for (const ec of (ecRes.data || []) as Array<Record<string, unknown>>) {
+        if (!ecByRiderId.has(String(ec.rider_id))) {
+          ecByRiderId.set(String(ec.rider_id), ec);
+        }
+      }
+
       const riders: RiderProfile[] = ridersRaw.map((r) => {
-        const ecList = Array.isArray(r.rider_emergency_contacts)
-          ? (r.rider_emergency_contacts as Array<Record<string, unknown>>)
-          : r.rider_emergency_contacts
-            ? [r.rider_emergency_contacts as Record<string, unknown>]
-            : [];
-        const ec = ecList[0];
-        const allowEc = canSeeEmergency || (ctx.linkedRiderId && String(r.id) === ctx.linkedRiderId);
+        const rid = String(r.id);
+        const allowEc = canSeeEmergency || (ctx.linkedRiderId && rid === ctx.linkedRiderId);
+        const ec = allowEc ? ecByRiderId.get(rid) : undefined;
         return {
-          id: String(r.id),
+          id: rid,
           fullName: String(r.full_name),
           email: String(r.email),
           birthDate: String(r.birth_date),
@@ -1229,10 +1349,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
         ctx.isSaasAdmin || ctx.permissions.has('homologation.export') || ctx.permissions.has('result.read')
           ? await Promise.all(
               (homSubsRes.data || []).map(async (sub: Record<string, unknown>) => {
-                const fileRow = Array.isArray(sub.files)
-                  ? (sub.files[0] as Record<string, unknown> | undefined) ?? null
-                  : (sub.files as Record<string, unknown> | null);
-                const csvPayload = await resolveCsvPayload(sub, fileRow);
+                const fileRow = sub.export_file_id
+                  ? (fileById.get(String(sub.export_file_id)) ?? null)
+                  : null;
+                const csvPayload = await resolveCsvPayload(
+                  sub,
+                  fileRow,
+                  options.adminClientOverride,
+                );
                 return {
                   id: String(sub.id),
                   eventId: String(sub.event_id),
@@ -1322,9 +1446,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
       let sr2026;
       if (targetRider) {
         const [qualData, pbpCfg, srCfg] = await Promise.all([
-          loadMappedEventsAndResultsForQualification(targetRider.id),
-          loadQualificationConfig('PBP-2027'),
-          loadQualificationConfig('SR-2026'),
+          loadMappedEventsAndResultsForQualification(targetRider.id, options.adminClientOverride),
+          loadQualificationConfig('PBP-2027', options.adminClientOverride),
+          loadQualificationConfig('SR-2026', options.adminClientOverride),
         ]);
         pbp2027 = evaluateRiderQualification({
           rider: targetRider,
@@ -1399,13 +1523,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // POST /api/events (RF-004, RF-005, RN-001, RN-018)
   app.post('/api/events', async (req, res) => {
     try {
-      const ctx = await resolveAuthenticatedContext(req);
+      const ctx = await resolveCtx(req);
       const orgId = ctx.activeOrganizationId;
       if (!orgId) {
         throw new HttpError(403, 'Selecione uma organização com vínculo ativo para criar eventos.');
       }
       assertPermission(ctx, 'event.write');
-      const admin = getSupabaseAdmin();
+      const admin = getAdmin();
 
       const {
         name,
@@ -1452,7 +1576,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         throw new HttpError(400, 'Campos obrigatórios ausentes (nome, distância, data, horário e regra).');
       }
 
-      const ruleVersions = await loadRuleVersions();
+      const ruleVersions = await loadRuleVersions(options.adminClientOverride);
       const rule = ruleVersions.find((r) => r.id === ruleVersionId);
       if (!rule) throw new HttpError(400, 'Versão de regulamento inválida.');
 
@@ -1587,6 +1711,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         entityId: String(createdEvent.id),
         reason: `Criação de evento ${context.toUpperCase()} com regra pinada ${rule.versionLabel}`,
         afterSummary: `${createdEvent.name} (${createdEvent.nominal_distance_km}km)`,
+        adminClientOverride: options.adminClientOverride,
       });
 
       res.status(201).json({
@@ -2483,12 +2608,20 @@ export function createApp(options: CreateAppOptions = {}): Express {
       };
     }
 
-    const { data: control } = await admin
-      .from('controls')
-      .select('*, control_windows(*)')
-      .eq('id', controlId)
-      .eq('event_id', eventId)
-      .maybeSingle();
+    const [{ data: control }, { data: win }] = await Promise.all([
+      admin
+        .from('controls')
+        .select('*')
+        .eq('id', controlId)
+        .eq('event_id', eventId)
+        .maybeSingle(),
+      admin
+        .from('control_windows')
+        .select('*')
+        .eq('control_id', controlId)
+        .eq('event_id', eventId)
+        .maybeSingle(),
+    ]);
     if (!control) {
       return { status: 'conflict', message: 'Ponto de controle não pertence ao evento.' };
     }
@@ -2518,10 +2651,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
       .eq('control_id', controlId)
       .eq('rider_id', riderId)
       .limit(1);
-
-    const win = Array.isArray(control.control_windows)
-      ? control.control_windows[0]
-      : control.control_windows;
 
     const ts = new Date(params.deviceTimestampUtc).getTime();
     if (Number.isNaN(ts)) {
@@ -3258,11 +3387,11 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // POST /api/events/:id/homologation/export (RF-020, RN-002, RN-009)
   app.post('/api/events/:id/homologation/export', async (req, res) => {
     try {
-      const ctx = await resolveAuthenticatedContext(req);
-      const admin = getSupabaseAdmin();
+      const ctx = await resolveCtx(req);
+      const admin = getAdmin();
       const { data: ev, error: evErr } = await admin
         .from('events')
-        .select('*, event_authorizations(*), organizations:organization_id(acp_code)')
+        .select('*')
         .eq('id', req.params.id)
         .single();
       if (evErr || !ev) throw new HttpError(404, 'Evento não encontrado.');
@@ -3272,13 +3401,17 @@ export function createApp(options: CreateAppOptions = {}): Express {
         throw new HttpError(400, 'RN-009: Provas amadoras não geram planilha de homologação BRM.');
       }
 
-      const { data: validatedResults } = await admin
-        .from('result_versions')
-        .select('*, riders:rider_id(full_name, birth_date), registrations:registration_id(bib_number)')
-        .eq('event_id', ev.id)
-        .eq('is_current', true)
-        .in('result_stage', ['validated_by_organizer', 'rectified_by_organizer'])
-        .eq('operational_outcome', 'finished');
+      const [{ data: authRow }, { data: orgRow }, { data: validatedResults }] = await Promise.all([
+        admin.from('event_authorizations').select('*').eq('event_id', ev.id).maybeSingle(),
+        admin.from('organizations').select('acp_code').eq('id', ev.organization_id).maybeSingle(),
+        admin
+          .from('result_versions')
+          .select('*')
+          .eq('event_id', ev.id)
+          .eq('is_current', true)
+          .in('result_stage', ['validated_by_organizer', 'rectified_by_organizer'])
+          .eq('operational_outcome', 'finished'),
+      ]);
 
       const approved = validatedResults || [];
       if (approved.length === 0) {
@@ -3288,24 +3421,37 @@ export function createApp(options: CreateAppOptions = {}): Express {
         );
       }
 
-      const { data: confs } = await admin
-        .from('homologation_confirmations')
-        .select('rider_id, official_homologation_number')
-        .eq('event_id', ev.id);
+      const approvedRiderIds = Array.from(new Set(approved.map((r) => String(r.rider_id))));
+      const approvedRegIds = Array.from(new Set(approved.map((r) => String(r.registration_id))));
+
+      const [{ data: confs }, { data: ridersRows }, { data: regsRows }] = await Promise.all([
+        admin
+          .from('homologation_confirmations')
+          .select('rider_id, official_homologation_number')
+          .eq('event_id', ev.id),
+        approvedRiderIds.length > 0
+          ? admin.from('riders').select('id, full_name, birth_date').in('id', approvedRiderIds)
+          : Promise.resolve({ data: [] }),
+        approvedRegIds.length > 0
+          ? admin.from('registrations').select('id, bib_number').in('id', approvedRegIds)
+          : Promise.resolve({ data: [] }),
+      ]);
+
       const confMap = new Map(
         (confs || []).map((c) => [String(c.rider_id), String(c.official_homologation_number)]),
       );
-
-      const authRow = Array.isArray(ev.event_authorizations)
-        ? ev.event_authorizations[0]
-        : ev.event_authorizations;
-      const orgRow = Array.isArray(ev.organizations) ? ev.organizations[0] : ev.organizations;
+      const riderById = new Map(
+        ((ridersRows || []) as Array<Record<string, unknown>>).map((r) => [String(r.id), r]),
+      );
+      const regById = new Map(
+        ((regsRows || []) as Array<Record<string, unknown>>).map((r) => [String(r.id), r]),
+      );
 
       const lines = [
         'ACP_CLUB;EVENT_REF;MODALITY;EVENT_DATE;BIB;RIDER_NAME;BIRTH_DATE;ELAPSED_TIME;INTERNAL_STATUS;OFFICIAL_HOMOLOGATION_NUMBER',
         ...approved.map((r) => {
-          const rider = Array.isArray(r.riders) ? r.riders[0] : r.riders;
-          const reg = Array.isArray(r.registrations) ? r.registrations[0] : r.registrations;
+          const rider = riderById.get(String(r.rider_id));
+          const reg = regById.get(String(r.registration_id));
           const internalStatus = mapStageOutcomeToInternalStatus(
             String(r.result_stage),
             String(r.operational_outcome),
@@ -3386,6 +3532,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         entityType: 'homologation_submission',
         entityId: String(subRow.id),
         reason: `Exportação oficial para ${approved.length} ciclista(s) sem declaração automática de homologação`,
+        adminClientOverride: options.adminClientOverride,
       });
 
       res.status(201).json({
@@ -3523,14 +3670,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // POST /api/rules (US-07: Publish new rule version without altering historical events)
   app.post('/api/rules', async (req, res) => {
     try {
-      const ctx = await resolveAuthenticatedContext(req);
+      const ctx = await resolveCtx(req);
       if (!ctx.isSaasAdmin) {
         throw new HttpError(
           403,
           'Apenas administradores da plataforma SaaS podem publicar novas versões normativas.',
         );
       }
-      const admin = getSupabaseAdmin();
+      const admin = getAdmin();
 
       const { authorityName, scope, versionLabel, effectiveFrom, sourceUrl, formulaNotes } =
         req.body as {
@@ -3635,6 +3782,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
         entityId: String(rvRow.id),
         reason: 'Publicação de nova versão normativa preservando histórico imutável de eventos.',
         afterSummary: `${rvRow.version_label} (${rvRow.validation_state})`,
+        adminClientOverride: options.adminClientOverride,
       });
 
       res.status(201).json({ ruleVersion: rvRow });
@@ -3780,8 +3928,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // GET /api/files/:id/signed-url (Private Storage temporary URL)
   app.get('/api/files/:id/signed-url', async (req, res) => {
     try {
-      const ctx = await resolveAuthenticatedContext(req);
-      const admin = getSupabaseAdmin();
+      const ctx = await resolveCtx(req);
+      const admin = getAdmin();
       const { data: fileRow, error: fileErr } = await admin
         .from('files')
         .select('*')
@@ -3796,12 +3944,18 @@ export function createApp(options: CreateAppOptions = {}): Express {
       if (fileRow.file_category === 'gpx_route') {
         const { data: rv } = await admin
           .from('route_versions')
-          .select('events:event_id(status)')
+          .select('event_id')
           .eq('gpx_file_id', fileRow.id)
           .maybeSingle();
-        const ev = Array.isArray(rv?.events) ? rv?.events[0] : rv?.events;
-        if (ev && ['published', 'in_operation', 'closed'].includes(String(ev.status))) {
-          isPublicGpx = true;
+        if (rv?.event_id) {
+          const { data: ev } = await admin
+            .from('events')
+            .select('status')
+            .eq('id', rv.event_id)
+            .maybeSingle();
+          if (ev && ['published', 'in_operation', 'closed'].includes(String(ev.status))) {
+            isPublicGpx = true;
+          }
         }
       }
       if (!ctx.isSaasAdmin && !isOrgMember && !isPublicGpx) {
@@ -3817,6 +3971,799 @@ export function createApp(options: CreateAppOptions = {}): Express {
       res.json({ signedUrl: signed.signedUrl, expiresInSeconds: 120 });
     } catch (err) {
       sendError(res, err, 'Erro ao obter URL assinada.');
+    }
+  });
+
+  // ============================================================================
+  // PAINEL ADMINISTRATIVO GLOBAL DO SAAS (Etapa 1 — Exclusivo saas_platform_admins)
+  // ============================================================================
+
+  app.get('/api/admin/overview', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const [orgsRes, membershipsRes, saasAdminsRes, eventsRes, ridersRes, authUsers] =
+        await Promise.all([
+          admin
+            .from('organizations')
+            .select('id, is_active, authorization_status'),
+          admin.from('memberships').select('id, status'),
+          admin.from('saas_platform_admins').select('user_id, is_active'),
+          admin.from('events').select('id, status'),
+          admin.from('riders').select('id'),
+          listAllAuthUsers(admin),
+        ]);
+
+      if (orgsRes.error) throw new HttpError(500, orgsRes.error.message);
+      if (membershipsRes.error) throw new HttpError(500, membershipsRes.error.message);
+      if (saasAdminsRes.error) throw new HttpError(500, saasAdminsRes.error.message);
+
+      const orgRows = (orgsRes.data || []) as Array<Record<string, unknown>>;
+      const memRows = (membershipsRes.data || []) as Array<Record<string, unknown>>;
+      const saasRows = (saasAdminsRes.data || []) as Array<Record<string, unknown>>;
+      const eventRows = (eventsRes.data || []) as Array<Record<string, unknown>>;
+
+      const authUserById = new Map(authUsers.map((u) => [String(u.id), u]));
+      const founderConfigured = saasRows.some((s) => {
+        if (s.is_active !== true) return false;
+        const u = authUserById.get(String(s.user_id));
+        return (u?.email || '').toLowerCase() === FOUNDER_SUPERADMIN_EMAIL;
+      });
+
+      res.json({
+        organizations: {
+          total: orgRows.length,
+          active: orgRows.filter(
+            (o) => o.is_active === true && o.authorization_status !== 'suspended',
+          ).length,
+          inactive: orgRows.filter(
+            (o) => o.is_active === false && o.authorization_status !== 'suspended',
+          ).length,
+          suspended: orgRows.filter((o) => o.authorization_status === 'suspended').length,
+          authorizedBrm: orgRows.filter((o) => o.authorization_status === 'authorized_brm').length,
+          amateurOnly: orgRows.filter((o) => o.authorization_status === 'amateur_only').length,
+          pendingValidation: orgRows.filter(
+            (o) => o.authorization_status === 'pending_validation',
+          ).length,
+        },
+        users: {
+          totalAuthUsers: authUsers.length,
+          confirmedAuthUsers: authUsers.filter((u) => Boolean(u.email_confirmed_at)).length,
+          unconfirmedAuthUsers: authUsers.filter((u) => !u.email_confirmed_at).length,
+        },
+        memberships: {
+          total: memRows.length,
+          active: memRows.filter((m) => m.status === 'active').length,
+          suspended: memRows.filter((m) => m.status === 'suspended').length,
+          revoked: memRows.filter((m) => m.status === 'revoked').length,
+          invited: memRows.filter((m) => m.status === 'invited').length,
+        },
+        saasAdmins: {
+          total: saasRows.length,
+          active: saasRows.filter((s) => s.is_active === true).length,
+          founderEmail: FOUNDER_SUPERADMIN_EMAIL,
+          founderConfigured,
+        },
+        events: {
+          total: eventRows.length,
+          published: eventRows.filter((e) => e.status === 'published').length,
+          inOperation: eventRows.filter((e) => e.status === 'in_operation').length,
+          closed: eventRows.filter((e) => e.status === 'closed' || e.status === 'archived').length,
+        },
+        riders: {
+          total: (ridersRes.data || []).length,
+        },
+      });
+    } catch (err) {
+      sendError(res, err, 'Erro ao carregar visão geral administrativa do SaaS.');
+    }
+  });
+
+  app.get('/api/admin/organizations', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const [orgsRes, memsRes, rolesRes, orgRolesRes, eventsRes, authUsers] = await Promise.all([
+        admin.from('organizations').select('*').order('name'),
+        admin.from('memberships').select('*').order('created_at', { ascending: false }),
+        admin.from('roles').select('id, code, name').order('code'),
+        admin.from('organization_roles').select('id, organization_id, role_id, display_name, is_active'),
+        admin.from('events').select('id, organization_id, status'),
+        listAllAuthUsers(admin),
+      ]);
+
+      if (orgsRes.error) throw new HttpError(500, orgsRes.error.message);
+      if (memsRes.error) throw new HttpError(500, memsRes.error.message);
+
+      const authMap = new Map(authUsers.map((u) => [String(u.id), u]));
+      const roleMap = new Map(
+        ((rolesRes.data || []) as Array<Record<string, unknown>>).map((r) => [String(r.id), r]),
+      );
+      const orgRoleMap = new Map(
+        ((orgRolesRes.data || []) as Array<Record<string, unknown>>).map((or) => [String(or.id), or]),
+      );
+
+      const eventsByOrg = new Map<string, Array<Record<string, unknown>>>();
+      for (const ev of (eventsRes.data || []) as Array<Record<string, unknown>>) {
+        const list = eventsByOrg.get(String(ev.organization_id)) ?? [];
+        list.push(ev);
+        eventsByOrg.set(String(ev.organization_id), list);
+      }
+
+      const membersByOrg = new Map<string, Array<Record<string, unknown>>>();
+      for (const m of (memsRes.data || []) as Array<Record<string, unknown>>) {
+        const u = authMap.get(String(m.user_id));
+        const roleRow = roleMap.get(String(m.role_id));
+        const orgRoleRow = m.organization_role_id
+          ? orgRoleMap.get(String(m.organization_role_id))
+          : undefined;
+        const list = membersByOrg.get(String(m.organization_id)) ?? [];
+        list.push({
+          membershipId: String(m.id),
+          userId: String(m.user_id),
+          email: u?.email || 'Conta Auth não localizada',
+          fullName: u ? formatAuthUserName(u) : 'Usuário',
+          roleId: String(m.role_id),
+          roleCode: String(roleRow?.code || 'auditor'),
+          roleName: String(roleRow?.name || 'Auditor'),
+          organizationRoleId: m.organization_role_id ? String(m.organization_role_id) : null,
+          organizationRoleName: orgRoleRow ? String(orgRoleRow.display_name) : null,
+          status: String(m.status),
+          createdAt: String(m.created_at),
+        });
+        membersByOrg.set(String(m.organization_id), list);
+      }
+
+      const organizations = ((orgsRes.data || []) as Array<Record<string, unknown>>).map((org) => {
+        const orgId = String(org.id);
+        const orgEvents = eventsByOrg.get(orgId) ?? [];
+        const orgMembers = membersByOrg.get(orgId) ?? [];
+        return {
+          id: orgId,
+          slug: String(org.slug),
+          name: String(org.name),
+          legalName: org.legal_name ? String(org.legal_name) : null,
+          cityState: String(org.city_state),
+          acpCode: org.acp_code ? String(org.acp_code) : null,
+          authorizationStatus: String(org.authorization_status),
+          sanctionEntity: String(org.sanction_entity || ''),
+          sanctionReference: String(org.sanction_reference || ''),
+          allowBrm: Boolean(org.allow_brm),
+          allowAmateur: Boolean(org.allow_amateur),
+          contactEmail: String(org.contact_email || ''),
+          isActive: Boolean(org.is_active),
+          createdAt: String(org.created_at),
+          eventCount: orgEvents.length,
+          closedEventCount: orgEvents.filter(
+            (e) => e.status === 'closed' || e.status === 'archived',
+          ).length,
+          memberCount: orgMembers.length,
+          activeMemberCount: orgMembers.filter((m) => m.status === 'active').length,
+          members: orgMembers,
+        };
+      });
+
+      res.json({
+        organizations,
+        roles: (rolesRes.data || []).map((r: Record<string, unknown>) => ({
+          id: String(r.id),
+          code: String(r.code),
+          name: String(r.name),
+        })),
+        organizationRoles: (orgRolesRes.data || []).map((or: Record<string, unknown>) => ({
+          id: String(or.id),
+          organizationId: String(or.organization_id),
+          roleId: String(or.role_id),
+          displayName: String(or.display_name),
+          isActive: Boolean(or.is_active),
+        })),
+      });
+    } catch (err) {
+      sendError(res, err, 'Erro ao listar organizações no painel global.');
+    }
+  });
+
+  app.patch('/api/admin/organizations/:id/status', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const { action, authorizationStatus, justification } = req.body as {
+        action: 'activate' | 'suspend' | 'inactivate';
+        authorizationStatus?: 'authorized_brm' | 'amateur_only' | 'pending_validation';
+        justification: string;
+      };
+
+      if (!justification || justification.trim().length < 5) {
+        throw new HttpError(
+          400,
+          'Justificativa obrigatória (mínimo 5 caracteres) para alterar o status da organização.',
+        );
+      }
+
+      const { data: org, error: orgErr } = await admin
+        .from('organizations')
+        .select('*')
+        .eq('id', req.params.id)
+        .maybeSingle();
+      if (orgErr || !org) {
+        throw new HttpError(404, 'Organização não encontrada.');
+      }
+
+      const { data: closedEvents } = await admin
+        .from('events')
+        .select('id')
+        .eq('organization_id', org.id)
+        .in('status', ['closed', 'archived']);
+      const historicalClosedEventsCount = (closedEvents || []).length;
+
+      let nextIsActive = Boolean(org.is_active);
+      let nextAuthStatus = String(org.authorization_status);
+      let nextAllowBrm = Boolean(org.allow_brm);
+
+      if (action === 'suspend') {
+        nextAuthStatus = 'suspended';
+        nextAllowBrm = false;
+      } else if (action === 'inactivate') {
+        nextIsActive = false;
+      } else if (action === 'activate') {
+        nextIsActive = true;
+        const hasAcp = Boolean(org.acp_code && String(org.acp_code).trim().length > 0);
+        if (authorizationStatus === 'authorized_brm') {
+          if (!hasAcp) {
+            throw new HttpError(
+              400,
+              'RN-001: Organização sem código ACP cadastrado não pode ser ativada como authorized_brm.',
+            );
+          }
+          nextAuthStatus = 'authorized_brm';
+          nextAllowBrm = true;
+        } else if (authorizationStatus === 'pending_validation') {
+          nextAuthStatus = 'pending_validation';
+          nextAllowBrm = false;
+        } else {
+          nextAuthStatus =
+            org.authorization_status === 'suspended'
+              ? hasAcp
+                ? 'authorized_brm'
+                : 'amateur_only'
+              : authorizationStatus || String(org.authorization_status);
+          nextAllowBrm = nextAuthStatus === 'authorized_brm' && hasAcp;
+        }
+      } else {
+        throw new HttpError(400, 'Ação administrativa inválida (use activate, suspend ou inactivate).');
+      }
+
+      const { data: updated, error: updErr } = await admin
+        .from('organizations')
+        .update({
+          is_active: nextIsActive,
+          authorization_status: nextAuthStatus,
+          allow_brm: nextAllowBrm,
+        })
+        .eq('id', org.id)
+        .select('*')
+        .single();
+
+      if (updErr || !updated) {
+        throw new HttpError(400, updErr?.message || 'Falha ao atualizar status da organização.');
+      }
+
+      await insertAuditLog({
+        organizationId: String(org.id),
+        ctx,
+        action: `SAAS_ORG_${action.toUpperCase()}`,
+        entityType: 'organization',
+        entityId: String(org.id),
+        reason: justification.trim(),
+        beforeSummary: {
+          is_active: org.is_active,
+          authorization_status: org.authorization_status,
+          allow_brm: org.allow_brm,
+        },
+        afterSummary: {
+          is_active: updated.is_active,
+          authorization_status: updated.authorization_status,
+          allow_brm: updated.allow_brm,
+          historicalClosedEventsPreserved: historicalClosedEventsCount,
+        },
+        adminClientOverride: options.adminClientOverride,
+      });
+
+      res.json({
+        organization: updated,
+        historicalClosedEventsPreserved: historicalClosedEventsCount,
+      });
+    } catch (err) {
+      sendError(res, err, 'Erro ao atualizar status da organização.');
+    }
+  });
+
+  app.get('/api/admin/users', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const page = Math.max(1, Number(req.query.page || 1) || 1);
+      const perPage = Math.min(100, Math.max(1, Number(req.query.perPage || 20) || 20));
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+
+      const allAuthUsers = await listAllAuthUsers(admin);
+      const filteredUsers = search
+        ? allAuthUsers.filter((u) => {
+            const email = (u.email || '').toLowerCase();
+            const name = formatAuthUserName(u).toLowerCase();
+            return email.includes(search) || name.includes(search);
+          })
+        : allAuthUsers;
+
+      const total = filteredUsers.length;
+      const start = (page - 1) * perPage;
+      const pagedUsers = filteredUsers.slice(start, start + perPage);
+      const pagedIds = pagedUsers.map((u) => String(u.id));
+
+      const [memsRes, orgsRes, rolesRes, orgRolesRes, saasRes] = await Promise.all([
+        pagedIds.length > 0
+          ? admin.from('memberships').select('*').in('user_id', pagedIds)
+          : Promise.resolve({ data: [], error: null }),
+        admin.from('organizations').select('id, name, is_active, authorization_status'),
+        admin.from('roles').select('id, code, name'),
+        admin.from('organization_roles').select('id, organization_id, role_id, display_name, is_active'),
+        admin.from('saas_platform_admins').select('user_id, is_active'),
+      ]);
+
+      const orgMap = new Map(
+        ((orgsRes.data || []) as Array<Record<string, unknown>>).map((o) => [String(o.id), o]),
+      );
+      const roleMap = new Map(
+        ((rolesRes.data || []) as Array<Record<string, unknown>>).map((r) => [String(r.id), r]),
+      );
+      const orgRoleMap = new Map(
+        ((orgRolesRes.data || []) as Array<Record<string, unknown>>).map((or) => [String(or.id), or]),
+      );
+      const activeSaasIds = new Set(
+        ((saasRes.data || []) as Array<Record<string, unknown>>)
+          .filter((s) => s.is_active === true)
+          .map((s) => String(s.user_id)),
+      );
+
+      const memsByUser = new Map<string, Array<Record<string, unknown>>>();
+      for (const m of (memsRes.data || []) as Array<Record<string, unknown>>) {
+        const org = orgMap.get(String(m.organization_id));
+        const roleRow = roleMap.get(String(m.role_id));
+        const orgRoleRow = m.organization_role_id
+          ? orgRoleMap.get(String(m.organization_role_id))
+          : undefined;
+        const list = memsByUser.get(String(m.user_id)) ?? [];
+        list.push({
+          membershipId: String(m.id),
+          organizationId: String(m.organization_id),
+          organizationName: String(org?.name || 'Organização'),
+          roleId: String(m.role_id),
+          roleCode: String(roleRow?.code || 'auditor'),
+          roleName: String(roleRow?.name || 'Auditor'),
+          organizationRoleId: m.organization_role_id ? String(m.organization_role_id) : null,
+          organizationRoleName: orgRoleRow ? String(orgRoleRow.display_name) : null,
+          status: String(m.status),
+        });
+        memsByUser.set(String(m.user_id), list);
+      }
+
+      const users = pagedUsers.map((u) => ({
+        id: String(u.id),
+        email: u.email || '',
+        fullName: formatAuthUserName(u),
+        isConfirmed: Boolean(u.email_confirmed_at),
+        emailConfirmedAt: u.email_confirmed_at || null,
+        createdAt: u.created_at || null,
+        lastSignInAt: u.last_sign_in_at || null,
+        isSaasAdmin: activeSaasIds.has(String(u.id)),
+        memberships: memsByUser.get(String(u.id)) ?? [],
+      }));
+
+      res.json({
+        users,
+        pagination: {
+          page,
+          perPage,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / perPage)),
+        },
+      });
+    } catch (err) {
+      sendError(res, err, 'Erro ao listar usuários autenticados no painel global.');
+    }
+  });
+
+  app.post('/api/admin/memberships', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const { organizationId, userId, roleId, organizationRoleId, status, justification } =
+        req.body as {
+          organizationId: string;
+          userId: string;
+          roleId: string;
+          organizationRoleId?: string | null;
+          status?: 'active' | 'suspended';
+          justification: string;
+        };
+
+      if (!organizationId || !userId || !roleId) {
+        throw new HttpError(400, 'Organização, usuário e papel base são obrigatórios.');
+      }
+      if (!justification || justification.trim().length < 5) {
+        throw new HttpError(400, 'Justificativa obrigatória (mínimo 5 caracteres).');
+      }
+
+      const [{ data: org }, { data: roleRow }] = await Promise.all([
+        admin.from('organizations').select('id, name').eq('id', organizationId).maybeSingle(),
+        admin.from('roles').select('id, code, name').eq('id', roleId).maybeSingle(),
+      ]);
+      if (!org) throw new HttpError(404, 'Organização não encontrada.');
+      if (!roleRow) throw new HttpError(404, 'Papel RBAC não encontrado.');
+
+      if (organizationRoleId) {
+        const { data: orgRole } = await admin
+          .from('organization_roles')
+          .select('id, organization_id, role_id')
+          .eq('id', organizationRoleId)
+          .maybeSingle();
+        if (!orgRole || orgRole.organization_id !== organizationId || orgRole.role_id !== roleId) {
+          throw new HttpError(
+            400,
+            'Inconsistência RBAC: papel organizacional customizado não corresponde à organização ou ao papel base.',
+          );
+        }
+      }
+
+      const targetStatus = status === 'suspended' ? 'suspended' : 'active';
+      const nowIso = new Date().toISOString();
+
+      const { data: saved, error: upsertErr } = await admin
+        .from('memberships')
+        .upsert(
+          {
+            organization_id: organizationId,
+            user_id: userId,
+            role_id: roleId,
+            organization_role_id: organizationRoleId || null,
+            status: targetStatus,
+            invited_by: ctx.userId,
+            accepted_at: targetStatus === 'active' ? nowIso : null,
+            revoked_at: null,
+          },
+          { onConflict: 'organization_id,user_id' },
+        )
+        .select('*')
+        .single();
+
+      if (upsertErr || !saved) {
+        throw new HttpError(400, upsertErr?.message || 'Falha ao salvar vínculo organizacional.');
+      }
+
+      await insertAuditLog({
+        organizationId,
+        ctx,
+        action: 'SAAS_MEMBERSHIP_ASSIGNED',
+        entityType: 'membership',
+        entityId: String(saved.id),
+        reason: justification.trim(),
+        afterSummary: {
+          userId,
+          roleCode: roleRow.code,
+          organizationRoleId: organizationRoleId || null,
+          status: targetStatus,
+        },
+        adminClientOverride: options.adminClientOverride,
+      });
+
+      res.status(201).json({ membership: saved });
+    } catch (err) {
+      sendError(res, err, 'Erro ao atribuir vínculo organizacional.');
+    }
+  });
+
+  app.patch('/api/admin/memberships/:id', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const { roleId, organizationRoleId, status, justification } = req.body as {
+        roleId?: string;
+        organizationRoleId?: string | null;
+        status?: 'active' | 'suspended' | 'revoked';
+        justification: string;
+      };
+
+      if (!justification || justification.trim().length < 5) {
+        throw new HttpError(400, 'Justificativa obrigatória (mínimo 5 caracteres).');
+      }
+
+      const { data: existing, error: exErr } = await admin
+        .from('memberships')
+        .select('*')
+        .eq('id', req.params.id)
+        .maybeSingle();
+      if (exErr || !existing) throw new HttpError(404, 'Vínculo organizacional não encontrado.');
+
+      const nextRoleId = roleId || String(existing.role_id);
+      const nextOrgRoleId =
+        organizationRoleId === undefined
+          ? (existing.organization_role_id ? String(existing.organization_role_id) : null)
+          : organizationRoleId;
+
+      if (nextOrgRoleId) {
+        const { data: orgRole } = await admin
+          .from('organization_roles')
+          .select('id, organization_id, role_id')
+          .eq('id', nextOrgRoleId)
+          .maybeSingle();
+        if (
+          !orgRole ||
+          orgRole.organization_id !== existing.organization_id ||
+          orgRole.role_id !== nextRoleId
+        ) {
+          throw new HttpError(
+            400,
+            'Inconsistência RBAC: papel organizacional customizado não corresponde à organização ou papel base.',
+          );
+        }
+      }
+
+      const nextStatus = status || String(existing.status);
+      const { data: updated, error: updErr } = await admin
+        .from('memberships')
+        .update({
+          role_id: nextRoleId,
+          organization_role_id: nextOrgRoleId,
+          status: nextStatus,
+          revoked_at: nextStatus === 'revoked' ? new Date().toISOString() : null,
+        })
+        .eq('id', existing.id)
+        .select('*')
+        .single();
+
+      if (updErr || !updated) {
+        throw new HttpError(400, updErr?.message || 'Erro ao atualizar vínculo organizacional.');
+      }
+
+      await insertAuditLog({
+        organizationId: String(existing.organization_id),
+        ctx,
+        action: 'SAAS_MEMBERSHIP_UPDATED',
+        entityType: 'membership',
+        entityId: String(existing.id),
+        reason: justification.trim(),
+        beforeSummary: {
+          role_id: existing.role_id,
+          organization_role_id: existing.organization_role_id,
+          status: existing.status,
+        },
+        afterSummary: {
+          role_id: updated.role_id,
+          organization_role_id: updated.organization_role_id,
+          status: updated.status,
+        },
+        adminClientOverride: options.adminClientOverride,
+      });
+
+      res.json({ membership: updated });
+    } catch (err) {
+      sendError(res, err, 'Erro ao atualizar vínculo organizacional.');
+    }
+  });
+
+  app.get('/api/admin/saas-admins', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const [{ data: adminRows, error }, authUsers] = await Promise.all([
+        admin.from('saas_platform_admins').select('*').order('created_at', { ascending: true }),
+        listAllAuthUsers(admin),
+      ]);
+
+      if (error) throw new HttpError(500, error.message);
+      const authMap = new Map(authUsers.map((u) => [String(u.id), u]));
+
+      const admins = ((adminRows || []) as Array<Record<string, unknown>>).map((row) => {
+        const u = authMap.get(String(row.user_id));
+        const grantor = row.granted_by ? authMap.get(String(row.granted_by)) : undefined;
+        const email = u?.email || '';
+        return {
+          userId: String(row.user_id),
+          email,
+          fullName: u ? formatAuthUserName(u) : 'Usuário não localizado',
+          isActive: Boolean(row.is_active),
+          isPrimaryFounder: email.toLowerCase() === FOUNDER_SUPERADMIN_EMAIL,
+          grantedBy: row.granted_by ? String(row.granted_by) : null,
+          grantedByEmail: grantor?.email || null,
+          reason: String(row.reason || ''),
+          createdAt: String(row.created_at),
+          updatedAt: String(row.updated_at),
+        };
+      });
+
+      res.json({
+        admins,
+        founderEmail: FOUNDER_SUPERADMIN_EMAIL,
+      });
+    } catch (err) {
+      sendError(res, err, 'Erro ao listar administradores globais do SaaS.');
+    }
+  });
+
+  app.post('/api/admin/saas-admins', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const { email, userId, justification } = req.body as {
+        email?: string;
+        userId?: string;
+        justification: string;
+      };
+
+      if (!justification || justification.trim().length < 5) {
+        throw new HttpError(
+          400,
+          'Justificativa obrigatória (mínimo 5 caracteres) para conceder acesso de administrador global.',
+        );
+      }
+
+      const authUsers = await listAllAuthUsers(admin);
+      const targetUser = userId
+        ? authUsers.find((u) => u.id === userId.trim())
+        : email
+          ? authUsers.find((u) => (u.email || '').toLowerCase() === email.trim().toLowerCase())
+          : undefined;
+
+      if (!targetUser) {
+        throw new HttpError(
+          404,
+          'Conta não encontrada no Supabase Auth. O usuário deve cadastrar e confirmar sua conta antes de receber acesso global.',
+        );
+      }
+
+      const { data: saved, error: upsertErr } = await admin
+        .from('saas_platform_admins')
+        .upsert(
+          {
+            user_id: targetUser.id,
+            is_active: true,
+            granted_by: ctx.userId,
+            reason: justification.trim(),
+          },
+          { onConflict: 'user_id' },
+        )
+        .select('*')
+        .single();
+
+      if (upsertErr || !saved) {
+        throw new HttpError(400, upsertErr?.message || 'Erro ao conceder administrador global.');
+      }
+
+      await insertAuditLog({
+        organizationId: null,
+        ctx,
+        action: 'SAAS_ADMIN_GRANTED',
+        entityType: 'saas_platform_admin',
+        entityId: String(targetUser.id),
+        reason: justification.trim(),
+        afterSummary: {
+          email: targetUser.email || '',
+          is_active: true,
+        },
+        adminClientOverride: options.adminClientOverride,
+      });
+
+      res.status(201).json({ admin: saved });
+    } catch (err) {
+      sendError(res, err, 'Erro ao conceder acesso de administrador global.');
+    }
+  });
+
+  app.patch('/api/admin/saas-admins/:userId', async (req, res) => {
+    try {
+      const ctx = await resolveCtx(req);
+      assertSaasSuperadmin(ctx);
+      const admin = getAdmin();
+
+      const targetUserId = req.params.userId;
+      const { isActive, justification } = req.body as {
+        isActive: boolean;
+        justification: string;
+      };
+
+      if (typeof isActive !== 'boolean') {
+        throw new HttpError(400, 'Informe o campo isActive (true/false).');
+      }
+      if (!justification || justification.trim().length < 5) {
+        throw new HttpError(
+          400,
+          'Justificativa obrigatória (mínimo 5 caracteres) para alterar administrador global.',
+        );
+      }
+
+      const [{ data: existing, error: exErr }, { data: allActive }, authUsers] = await Promise.all([
+        admin.from('saas_platform_admins').select('*').eq('user_id', targetUserId).maybeSingle(),
+        admin.from('saas_platform_admins').select('user_id').eq('is_active', true),
+        listAllAuthUsers(admin),
+      ]);
+
+      if (exErr || !existing) {
+        throw new HttpError(404, 'Administrador global não encontrado.');
+      }
+
+      const targetUser = authUsers.find((u) => u.id === targetUserId);
+      const targetEmail = (targetUser?.email || '').toLowerCase();
+
+      if (!isActive) {
+        if (targetUserId === ctx.userId) {
+          throw new HttpError(
+            403,
+            'Não é permitido revogar o próprio acesso de administrador global ativo.',
+          );
+        }
+        if (targetEmail === FOUNDER_SUPERADMIN_EMAIL) {
+          throw new HttpError(
+            403,
+            `O administrador fundador (${FOUNDER_SUPERADMIN_EMAIL}) não pode ser revogado pelo painel.`,
+          );
+        }
+        const remainingActive = (allActive || []).filter(
+          (row) => String(row.user_id) !== targetUserId,
+        );
+        if (remainingActive.length === 0) {
+          throw new HttpError(
+            409,
+            'Não é permitido revogar o último administrador global ativo da plataforma.',
+          );
+        }
+      }
+
+      const { data: updated, error: updErr } = await admin
+        .from('saas_platform_admins')
+        .update({
+          is_active: isActive,
+          granted_by: isActive ? ctx.userId : existing.granted_by,
+          reason: justification.trim(),
+        })
+        .eq('user_id', targetUserId)
+        .select('*')
+        .single();
+
+      if (updErr || !updated) {
+        throw new HttpError(400, updErr?.message || 'Erro ao atualizar administrador global.');
+      }
+
+      await insertAuditLog({
+        organizationId: null,
+        ctx,
+        action: isActive ? 'SAAS_ADMIN_REACTIVATED' : 'SAAS_ADMIN_REVOKED',
+        entityType: 'saas_platform_admin',
+        entityId: targetUserId,
+        reason: justification.trim(),
+        beforeSummary: { is_active: existing.is_active, email: targetEmail },
+        afterSummary: { is_active: updated.is_active, email: targetEmail },
+        adminClientOverride: options.adminClientOverride,
+      });
+
+      res.json({ admin: updated });
+    } catch (err) {
+      sendError(res, err, 'Erro ao atualizar administrador global.');
     }
   });
 

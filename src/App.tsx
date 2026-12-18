@@ -204,7 +204,7 @@ export default function App() {
           ? selectedOrgId
           : mePayload.activeOrganizationId || mePayload.memberships[0]?.organizationId || '';
 
-      if (effectiveOrg !== selectedOrgId && effectiveOrg) {
+      if (effectiveOrg !== selectedOrgId) {
         setSelectedOrgId(effectiveOrg);
       }
 
@@ -318,6 +318,9 @@ export default function App() {
     setAuthSession(null);
     setAuthMe(null);
     setData(null);
+    setError(null);
+    setSelectedOrgId('');
+    setActiveRiderId('');
     setSelectedEventId(null);
   };
 
@@ -373,9 +376,14 @@ export default function App() {
     }
     return authMe.memberships.map((m) => ({
       id: m.organizationId,
-      label: `${m.organizationName} · ${ROLE_LABELS[m.uiRole]}`,
+      label: `${m.organizationName} · ${m.roleDisplayName || ROLE_LABELS[m.uiRole]}`,
     }));
   }, [authMe, data?.tenants]);
+
+  const activeRoleLabel = useMemo(() => {
+    if (activeMembership?.roleDisplayName) return activeMembership.roleDisplayName;
+    return ROLE_LABELS[role];
+  }, [activeMembership, role]);
 
   const activeTenant = useMemo(() => {
     const tenants = data?.tenants ?? [];
@@ -396,7 +404,11 @@ export default function App() {
     { id: 'fiscal', label: 'Console Fiscal Offline', icon: Radio },
     { id: 'results', label: 'Resultados e Homologação', icon: ClipboardCheck },
     { id: 'rider', label: 'Portal do Ciclista e PBP', icon: Award },
-    { id: 'governance', label: 'Regras e Auditoria', icon: ShieldCheck },
+    {
+      id: 'governance',
+      label: authMe?.isSaasAdmin ? 'Painel Admin SaaS' : 'Regras e Auditoria',
+      icon: ShieldCheck,
+    },
   ];
 
   const sectionTitle =
@@ -447,7 +459,7 @@ export default function App() {
           </div>
 
           <p className="text-xs text-slate-600">
-            Após configurar o arquivo <span className="font-mono">.env</span> e aplicar as 13
+            Após configurar o arquivo <span className="font-mono">.env</span> e aplicar as
             migrations em <span className="font-mono">supabase/migrations/</span>, recarregue a
             aplicação para autenticar via Supabase Auth.
           </p>
@@ -675,7 +687,7 @@ export default function App() {
               {authMe?.user.fullName || authSession.user.email}
             </div>
             <div className="text-[11px] text-blue-700 font-semibold mt-0.5">
-              {ROLE_LABELS[role]}
+              {activeRoleLabel}
             </div>
           </div>
         </div>
@@ -758,7 +770,7 @@ export default function App() {
                 </select>
               )}
               <div className="text-xs text-slate-700 font-medium">
-                {authMe?.user.fullName || authSession.user.email} · {ROLE_LABELS[role]}
+                {authMe?.user.fullName || authSession.user.email} · {activeRoleLabel}
               </div>
             </div>
             <nav className="flex-1 p-3 space-y-1">
@@ -821,19 +833,29 @@ export default function App() {
           <div className="hidden md:flex items-center gap-2 text-xs text-slate-600 whitespace-nowrap shrink-0">
             <span>{activeMembership?.organizationName || activeTenant.name}</span>
             <span aria-hidden="true">·</span>
-            <span>{ROLE_LABELS[role]}</span>
+            <span>{activeRoleLabel}</span>
           </div>
 
           <div className="shrink-0">
             <button
               type="button"
               onClick={() => {
-                setSection(allowedSections.includes('fiscal') ? 'fiscal' : 'rider');
+                setSection(
+                  authMe?.isSaasAdmin
+                    ? 'governance'
+                    : allowedSections.includes('fiscal')
+                      ? 'fiscal'
+                      : 'rider',
+                );
                 setSelectedEventId(null);
               }}
               className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              {allowedSections.includes('fiscal') ? 'Modo Campo Fiscal' : 'Minha Qualificação'}
+              {authMe?.isSaasAdmin
+                ? 'Admin SaaS'
+                : allowedSections.includes('fiscal')
+                  ? 'Modo Campo Fiscal'
+                  : 'Minha Qualificação'}
             </button>
           </div>
         </header>
@@ -847,8 +869,24 @@ export default function App() {
           )}
 
           {error && (
-            <div className="p-4 rounded-xl border border-red-200 bg-red-50 text-sm text-red-900">
-              {error}
+            <div className="p-4 rounded-xl border border-red-200 bg-red-50 text-sm text-red-900 flex flex-wrap items-center justify-between gap-3">
+              <div>{error}</div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => void loadIdentityAndBootstrap()}
+                  className="px-3 py-1.5 text-xs font-semibold rounded-lg border border-red-300 bg-white text-red-900 hover:bg-red-100 cursor-pointer"
+                >
+                  Tentar novamente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-red-700 text-white hover:bg-red-800 cursor-pointer"
+                >
+                  Encerrar Sessão
+                </button>
+              </div>
             </div>
           )}
 
@@ -1077,6 +1115,8 @@ export default function App() {
                 <GovernanceRulesView
                   data={data}
                   session={session}
+                  isSaasAdmin={Boolean(authMe?.isSaasAdmin)}
+                  currentUserId={authMe?.user.id || ''}
                   onRefresh={loadIdentityAndBootstrap}
                 />
               )}
